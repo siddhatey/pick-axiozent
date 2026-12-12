@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   ArrowUp,
@@ -28,17 +28,16 @@ import {
 } from '../lib/wasmDb';
 import { InGridAdCard, SubmissionRectAd } from '../components/AdSlot';
 import { downloadSelectionsCsv } from '../lib/csvExport';
-
-interface DrivePhoto {
-  id: string;
-  name: string;
-  mimeType: string;
-  thumbnailUrl: string;
-  previewUrl: string;
-}
+import {
+  type DrivePhoto,
+  decodeGalleryShareParam,
+  fetchDriveFilesClient,
+  safeFetchJson,
+} from '../lib/driveClient';
 
 export function GalleryViewPage() {
   const { slug = '' } = useParams<{ slug: string }>();
+  const [searchParams] = useSearchParams();
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
   const [gallery, setGallery] = useState<GalleryRecord | null>(null);
@@ -83,30 +82,35 @@ export function GalleryViewPage() {
         selected_at: string;
       }> = [];
 
-      try {
-        const res = await fetch(`/api/galleries/${encodeURIComponent(slug)}`);
-        if (res.ok) {
-          const data = (await res.json()) as {
-            gallery: GalleryRecord;
-            selections?: Array<{
-              filename: string;
-              drive_file_id: string;
-              selected_at: string;
-            }>;
-          };
-          if (data.gallery) {
-            gal = {
-              ...data.gallery,
-              whatsappNumber: data.gallery.whatsappNumber || '',
-            };
+      const res = await safeFetchJson<{
+        gallery?: GalleryRecord;
+        selections?: Array<{
+          filename: string;
+          drive_file_id: string;
+          selected_at: string;
+        }>;
+      }>(`/api/galleries/${encodeURIComponent(slug)}`);
+
+      if (res.isJsonApi && res.ok && res.data?.gallery) {
+        gal = {
+          ...res.data.gallery,
+          whatsappNumber: res.data.gallery.whatsappNumber || '',
+        };
+        await saveGallery(gal);
+        if (Array.isArray(res.data.selections) && res.data.selections.length > 0) {
+          serverSelections = res.data.selections;
+        }
+      }
+
+      if (!gal) {
+        const sharedParam = searchParams.get('d');
+        if (sharedParam) {
+          const decoded = decodeGalleryShareParam(slug, sharedParam);
+          if (decoded) {
+            gal = decoded;
             await saveGallery(gal);
-            if (Array.isArray(data.selections) && data.selections.length > 0) {
-              serverSelections = data.selections;
-            }
           }
         }
-      } catch {
-        // Fallback to local WASM SQLite record
       }
 
       if (!gal) {
@@ -128,38 +132,24 @@ export function GalleryViewPage() {
         map[s.driveFileId] = { filename: s.filename, selectedAt: s.selectedAt };
       }
 
-      try {
-        const driveRes = await fetch(
-          `/api/drive-files?folderId=${encodeURIComponent(gal.driveFolderId)}`
-        );
-        const driveData = (await driveRes.json()) as {
-          error?: string;
-          files?: DrivePhoto[];
-        };
-        if (!driveRes.ok) {
-          if (active) {
-            setGallery(gal);
-            setSelectedMap(map);
-            setErrorMsg(
-              driveData.error || 'Could not load photos from Google Drive folder.'
-            );
-            setLoading(false);
-          }
-          return;
-        }
+      const driveRes = await fetchDriveFilesClient(gal.driveFolderId);
+      if (!driveRes.ok) {
         if (active) {
           setGallery(gal);
           setSelectedMap(map);
-          setPhotos(driveData.files || []);
+          setErrorMsg(
+            driveRes.error || 'Could not load photos from Google Drive folder.'
+          );
           setLoading(false);
         }
-      } catch {
-        if (active) {
-          setGallery(gal);
-          setSelectedMap(map);
-          setErrorMsg('Unable to reach photo server. Please check your connection.');
-          setLoading(false);
-        }
+        return;
+      }
+
+      if (active) {
+        setGallery(gal);
+        setSelectedMap(map);
+        setPhotos(driveRes.files || []);
+        setLoading(false);
       }
     }
 
@@ -168,7 +158,7 @@ export function GalleryViewPage() {
       active = false;
       if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
     };
-  }, [slug]);
+  }, [slug, searchParams]);
 
   const selectedCount = useMemo(() => Object.keys(selectedMap).length, [selectedMap]);
 
@@ -275,7 +265,7 @@ export function GalleryViewPage() {
       }));
 
       await markGallerySubmitted(gallery.slug, now);
-      await fetch('/api/selections', {
+      await safeFetchJson('/api/selections', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -283,7 +273,7 @@ export function GalleryViewPage() {
           selections: rows,
           submitted: true,
         }),
-      }).catch(() => {});
+      });
 
       setGallery((g) => (g ? { ...g, submittedAt: now } : g));
       setSubmittedScreen(true);

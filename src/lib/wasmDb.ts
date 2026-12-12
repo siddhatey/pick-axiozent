@@ -189,7 +189,8 @@ async function persistDb(db: Database) {
 export async function getSuperAdminEmail(): Promise<string> {
   try {
     const res = await fetch('/api/config');
-    if (res.ok) {
+    const ct = res.headers.get('content-type') || '';
+    if (res.ok && ct.toLowerCase().includes('application/json')) {
       const data = (await res.json()) as { superAdminEmail?: string };
       if (data.superAdminEmail) {
         activeSuperAdminEmail = data.superAdminEmail.trim().toLowerCase();

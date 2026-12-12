@@ -44,18 +44,18 @@ import {
 import { extractDriveFolderId, isValidEmail, slugify } from '../lib/driveUtils';
 import { downloadSelectionsCsv } from '../lib/csvExport';
 import {
+  type DrivePhoto,
+  encodeGalleryShareParam,
+  fetchDriveFilesClient,
+  safeFetchJson,
+} from '../lib/driveClient';
+import {
   clearInMemorySession,
   getAuthHeaders,
   getInMemorySession,
   setInMemorySession,
 } from '../lib/authMemory';
 import { AdminPanel } from '../components/AdminPanel';
-
-interface DriveTestPhoto {
-  id: string;
-  name: string;
-  thumbnailUrl: string;
-}
 
 type DashboardTab = 'galleries' | 'backup' | 'admin';
 type GalleryFilter = 'all' | 'submitted' | 'active';
@@ -65,6 +65,7 @@ export function DashboardPage() {
   const [signedInEmail, setSignedInEmail] = useState<string>(initialSession.email);
   const [emailInput, setEmailInput] = useState(initialSession.email);
   const [checking, setChecking] = useState(true);
+  const [backendApiActive, setBackendApiActive] = useState(true);
   const [accessState, setAccessState] = useState<{
     checkedEmail: string;
     approved: boolean;
@@ -86,7 +87,7 @@ export function DashboardPage() {
     message: string;
     source?: string;
     count?: number;
-    previews?: DriveTestPhoto[];
+    previews?: DrivePhoto[];
   } | null>(null);
   const [createError, setCreateError] = useState('');
   const [creating, setCreating] = useState(false);
@@ -131,66 +132,49 @@ export function DashboardPage() {
     setStudioName(profile.studioName || '');
     setWhatsappNumber(profile.whatsappNumber || '');
 
-    // Pull server galleries & selections so cross-device updates stay fresh
-    try {
-      const serverGalRes = await fetch('/api/galleries', {
-        headers: { ...getAuthHeaders() },
-      });
-      if (serverGalRes.ok) {
-        const data = (await serverGalRes.json()) as { galleries?: GalleryRecord[] };
-        if (Array.isArray(data.galleries)) {
-          for (const g of data.galleries) {
-            await saveGallery({
-              ...g,
-              whatsappNumber: g.whatsappNumber || '',
-            });
-            const selRes = await fetch(`/api/selections?slug=${encodeURIComponent(g.slug)}`);
-            if (selRes.ok) {
-              const selData = (await selRes.json()) as {
-                selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
-              };
-              if (Array.isArray(selData.selections) && selData.selections.length > 0) {
-                await replaceSelections(g.slug, selData.selections);
-              }
-            }
-          }
+    const serverGalRes = await safeFetchJson<{ galleries?: GalleryRecord[] }>('/api/galleries', {
+      headers: { ...getAuthHeaders() },
+    });
+    if (serverGalRes.isJsonApi && serverGalRes.ok && serverGalRes.data?.galleries) {
+      for (const g of serverGalRes.data.galleries) {
+        await saveGallery({
+          ...g,
+          whatsappNumber: g.whatsappNumber || '',
+        });
+        const selRes = await safeFetchJson<{
+          selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+        }>(`/api/selections?slug=${encodeURIComponent(g.slug)}`);
+        if (selRes.isJsonApi && selRes.ok && Array.isArray(selRes.data?.selections) && selRes.data.selections.length > 0) {
+          await replaceSelections(g.slug, selRes.data.selections);
         }
       }
-    } catch {
-      // Offline fallback to local WASM SQLite
     }
 
     const list = await listGalleries(isAdmin ? undefined : email);
     setGalleries(list);
 
     if (isAdmin) {
-      let serverAllowlistLoaded = false;
       let serverCounts: Record<string, number> = {};
-      try {
-        const res = await fetch('/api/admin/allowlist', {
-          headers: { ...getAuthHeaders() },
-        });
-        if (res.ok) {
-          const data = (await res.json()) as {
-            allowlist?: Array<{
-              email: string;
-              studioName: string;
-              enabled: boolean;
-              isAdmin: boolean;
-              createdAt: string;
-            }>;
-            galleryCounts?: Record<string, number>;
-          };
-          if (Array.isArray(data.allowlist)) {
-            await replaceApprovedEmails(data.allowlist);
-            serverAllowlistLoaded = true;
-          }
-          if (data.galleryCounts) {
-            serverCounts = data.galleryCounts;
-          }
+      const adminRes = await safeFetchJson<{
+        allowlist?: Array<{
+          email: string;
+          studioName: string;
+          enabled: boolean;
+          isAdmin: boolean;
+          createdAt: string;
+        }>;
+        galleryCounts?: Record<string, number>;
+      }>('/api/admin/allowlist', {
+        headers: { ...getAuthHeaders() },
+      });
+
+      if (adminRes.isJsonApi && adminRes.ok && adminRes.data) {
+        if (Array.isArray(adminRes.data.allowlist)) {
+          await replaceApprovedEmails(adminRes.data.allowlist);
         }
-      } catch {
-        // Offline fallback
+        if (adminRes.data.galleryCounts) {
+          serverCounts = adminRes.data.galleryCounts;
+        }
       }
 
       const [emails, localCounts] = await Promise.all([
@@ -201,11 +185,7 @@ export function DashboardPage() {
       for (const [k, v] of Object.entries(serverCounts)) {
         mergedCounts[k] = Math.max(mergedCounts[k] || 0, v);
       }
-      if (!serverAllowlistLoaded) {
-        setApprovedEmails(emails);
-      } else {
-        setApprovedEmails(emails);
-      }
+      setApprovedEmails(emails);
       setGalleryCounts(mergedCounts);
     }
   }, []);
@@ -226,38 +206,33 @@ export function DashboardPage() {
       let approved = false;
       let isAdmin = false;
 
-      // Primary check via server session endpoint (issues in-memory Bearer token)
-      try {
-        const authRes = await fetch('/api/auth/session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: normalized }),
-        });
-        if (authRes.ok) {
-          const data = (await authRes.json()) as {
-            approved?: boolean;
-            isAdmin?: boolean;
-            token?: string;
-            superAdminEmail?: string;
-          };
-          if (data.superAdminEmail) {
-            setSuperAdminEmail(data.superAdminEmail);
-          }
-          if (data.approved && data.token) {
-            approved = true;
-            isAdmin = Boolean(data.isAdmin);
-            setInMemorySession(normalized, data.token);
-          } else {
-            approved = false;
-            isAdmin = false;
-            clearInMemorySession();
-          }
-        } else {
-          const localRes = await checkEmailAccess(normalized);
-          approved = localRes.approved;
-          isAdmin = localRes.isAdmin;
+      const authRes = await safeFetchJson<{
+        approved?: boolean;
+        isAdmin?: boolean;
+        token?: string;
+        superAdminEmail?: string;
+      }>('/api/auth/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: normalized }),
+      });
+
+      if (authRes.isJsonApi && authRes.ok && authRes.data) {
+        setBackendApiActive(true);
+        if (authRes.data.superAdminEmail) {
+          setSuperAdminEmail(authRes.data.superAdminEmail);
         }
-      } catch {
+        if (authRes.data.approved && authRes.data.token) {
+          approved = true;
+          isAdmin = Boolean(authRes.data.isAdmin);
+          setInMemorySession(normalized, authRes.data.token);
+        } else {
+          approved = false;
+          isAdmin = false;
+          clearInMemorySession();
+        }
+      } else {
+        setBackendApiActive(false);
         const localRes = await checkEmailAccess(normalized);
         approved = localRes.approved;
         isAdmin = localRes.isAdmin;
@@ -316,46 +291,29 @@ export function DashboardPage() {
 
     setTestLoading(true);
     setTestResult(null);
-    try {
-      const url = `/api/drive-files?folderId=${encodeURIComponent(folderId)}${
-        useSample ? '&sample=1' : ''
-      }`;
-      const res = await fetch(url);
-      const data = (await res.json()) as {
-        error?: string;
-        source?: string;
-        notice?: string;
-        files?: DriveTestPhoto[];
-      };
+    const res = await fetchDriveFilesClient(folderId, useSample);
+    setBackendApiActive(res.backendAvailable);
 
-      if (!res.ok) {
-        setTestResult({
-          ok: false,
-          message: data.error || 'Unable to verify Google Drive folder.',
-        });
-      } else {
-        const files = data.files || [];
-        setTestResult({
-          ok: true,
-          source: data.source,
-          count: files.length,
-          previews: files.slice(0, 4),
-          message:
-            data.source === 'sample-fallback'
-              ? `Ready with ${files.length} sample proof images (${
-                  data.notice || 'sample fallback mode'
-                }).`
-              : `Verified ${files.length} images from Google Drive folder.`,
-        });
-      }
-    } catch {
+    if (!res.ok) {
       setTestResult({
         ok: false,
-        message: 'Network error testing folder endpoint.',
+        message: res.error || 'Unable to verify Google Drive folder.',
       });
-    } finally {
-      setTestLoading(false);
+    } else {
+      setTestResult({
+        ok: true,
+        source: res.source,
+        count: res.files.length,
+        previews: res.files.slice(0, 4),
+        message:
+          res.source === 'sample-fallback'
+            ? `Ready with ${res.files.length} sample proof images (${
+                res.notice || 'sample fallback mode'
+              }).`
+            : `Verified ${res.files.length} images from Google Drive folder.`,
+      });
     }
+    setTestLoading(false);
   };
 
   const handleCreateGallery = async (e: React.FormEvent) => {
@@ -449,15 +407,17 @@ export function DashboardPage() {
     }
   };
 
-  const handleCopyLink = async (slug: string) => {
-    const shareUrl = `${window.location.origin}/g/${slug}`;
+  const handleCopyLink = async (gal: GalleryRecord) => {
+    const shareUrl = backendApiActive
+      ? `${window.location.origin}/g/${gal.slug}`
+      : `${window.location.origin}/g/${gal.slug}?d=${encodeGalleryShareParam(gal)}`;
     try {
       await navigator.clipboard.writeText(shareUrl);
     } catch {
       // ignore
     }
-    setCopiedSlug(slug);
-    setTimeout(() => setCopiedSlug((curr) => (curr === slug ? null : curr)), 2000);
+    setCopiedSlug(gal.slug);
+    setTimeout(() => setCopiedSlug((curr) => (curr === gal.slug ? null : curr)), 2000);
   };
 
   const handleCopyFilenames = async (slug: string) => {
@@ -477,19 +437,21 @@ export function DashboardPage() {
   const handleSyncGallerySelections = async (slug: string) => {
     setSyncingSlug(slug);
     try {
-      const res = await fetch(`/api/selections?slug=${encodeURIComponent(slug)}`);
-      if (res.ok) {
-        const data = (await res.json()) as {
-          selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
-        };
-        if (Array.isArray(data.selections) && data.selections.length > 0) {
-          await replaceSelections(slug, data.selections);
-          if (accessState) {
-            const list = await listGalleries(
-              accessState.isAdmin ? undefined : accessState.checkedEmail
-            );
-            setGalleries(list);
-          }
+      const res = await safeFetchJson<{
+        selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+      }>(`/api/selections?slug=${encodeURIComponent(slug)}`);
+      if (
+        res.isJsonApi &&
+        res.ok &&
+        Array.isArray(res.data?.selections) &&
+        res.data.selections.length > 0
+      ) {
+        await replaceSelections(slug, res.data.selections);
+        if (accessState) {
+          const list = await listGalleries(
+            accessState.isAdmin ? undefined : accessState.checkedEmail
+          );
+          setGalleries(list);
         }
       }
     } finally {
@@ -498,18 +460,16 @@ export function DashboardPage() {
   };
 
   const handleDownloadCsv = async (slug: string) => {
-    try {
-      const res = await fetch(`/api/selections?slug=${encodeURIComponent(slug)}`);
-      if (res.ok) {
-        const data = (await res.json()) as {
-          selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
-        };
-        if (Array.isArray(data.selections) && data.selections.length > 0) {
-          await replaceSelections(slug, data.selections);
-        }
-      }
-    } catch {
-      // Continue with local WASM SQLite selections
+    const res = await safeFetchJson<{
+      selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+    }>(`/api/selections?slug=${encodeURIComponent(slug)}`);
+    if (
+      res.isJsonApi &&
+      res.ok &&
+      Array.isArray(res.data?.selections) &&
+      res.data.selections.length > 0
+    ) {
+      await replaceSelections(slug, res.data.selections);
     }
 
     const rows = await getSelections(slug);
@@ -1118,7 +1078,7 @@ export function DashboardPage() {
                         <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#DCE6F0] pt-4 dark:border-[#263B55]">
                           <button
                             type="button"
-                            onClick={() => handleCopyLink(gal.slug)}
+                            onClick={() => handleCopyLink(gal)}
                             className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-1.5 text-xs font-semibold text-[#101E35] whitespace-nowrap transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
                           >
                             {isCopied ? (

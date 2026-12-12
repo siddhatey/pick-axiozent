@@ -448,13 +448,69 @@ async function startServer() {
 
     const apiKey = process.env.GOOGLE_DRIVE_API_KEY?.trim();
 
-    if (useSample || folderId === 'demo' || !apiKey) {
+    if (useSample || folderId === 'demo') {
       res.json({
         source: 'sample-fallback',
         folderId,
-        notice: apiKey
-          ? 'Showing sample proof gallery.'
-          : 'GOOGLE_DRIVE_API_KEY is not configured on the server; serving 30 sample editorial proofs for testing.',
+        notice: 'Serving 30 sample editorial proofs for testing.',
+        files: buildSamplePhotos(30),
+      });
+      return;
+    }
+
+    if (!apiKey) {
+      try {
+        const viewUrl = `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(folderId)}#list`;
+        const pubRes = await fetch(viewUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+        if (pubRes.ok) {
+          const html = await pubRes.text();
+          const entryRegex =
+            /id="entry-([a-zA-Z0-9_-]{10,128})"[\s\S]*?<div class="flip-entry-title">([^<]+)<\/div>/g;
+          const publicFiles: Array<{
+            id: string;
+            name: string;
+            mimeType: string;
+            thumbnailUrl: string;
+            previewUrl: string;
+          }> = [];
+          let match: RegExpExecArray | null;
+          while ((match = entryRegex.exec(html)) !== null && publicFiles.length < 500) {
+            const id = match[1];
+            const name = match[2]
+              .trim()
+              .replace(/&amp;/g, '&')
+              .replace(/&lt;/g, '<')
+              .replace(/&gt;/g, '>')
+              .replace(/&quot;/g, '"')
+              .replace(/&#39;/g, "'");
+            if (/\.(jpe?g|png|webp|gif|heic|bmp)$/i.test(name)) {
+              publicFiles.push({
+                id,
+                name,
+                mimeType: 'image/jpeg',
+                thumbnailUrl: `https://drive.google.com/thumbnail?id=${encodeURIComponent(id)}&sz=w600`,
+                previewUrl: `https://drive.google.com/thumbnail?id=${encodeURIComponent(id)}&sz=w1600`,
+              });
+            }
+          }
+          if (publicFiles.length > 0) {
+            res.json({
+              source: 'google-drive-public',
+              folderId,
+              files: publicFiles,
+            });
+            return;
+          }
+        }
+      } catch {
+        // fall through to sample fallback
+      }
+
+      res.json({
+        source: 'sample-fallback',
+        folderId,
+        notice:
+          'GOOGLE_DRIVE_API_KEY is not configured and no public image index was returned; serving 30 sample editorial proofs for testing.',
         files: buildSamplePhotos(30),
       });
       return;
