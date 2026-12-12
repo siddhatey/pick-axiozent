@@ -1,0 +1,8 @@
+{
+  "name": "Axiozent Pick",
+  "description": "Free, unlimited mobile-first photo selection for photographers powered by Google Drive, WebAssembly SQLite, and instant CSV export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

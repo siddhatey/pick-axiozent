@@ -1,0 +1,1356 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  Check,
+  Copy,
+  Database,
+  Download,
+  ExternalLink,
+  FileText,
+  FolderOpen,
+  LogOut,
+  Mail,
+  MessageCircle,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  type ApprovedEmailRecord,
+  type GalleryRecord,
+  checkEmailAccess,
+  deleteGalleryBySlug,
+  exportJsonBackup,
+  exportSqliteBinary,
+  getActiveSuperAdminEmailSync,
+  getGalleryCountsByEmail,
+  getSelections,
+  getStudioProfile,
+  getWasmDb,
+  importJsonBackup,
+  importSqliteBinary,
+  listApprovedEmails,
+  listGalleries,
+  replaceApprovedEmails,
+  replaceSelections,
+  saveGallery,
+  saveStudioProfile,
+} from '../lib/wasmDb';
+import { extractDriveFolderId, isValidEmail, slugify } from '../lib/driveUtils';
+import { downloadSelectionsCsv } from '../lib/csvExport';
+import {
+  clearInMemorySession,
+  getAuthHeaders,
+  getInMemorySession,
+  setInMemorySession,
+} from '../lib/authMemory';
+import { AdminPanel } from '../components/AdminPanel';
+
+interface DriveTestPhoto {
+  id: string;
+  name: string;
+  thumbnailUrl: string;
+}
+
+type DashboardTab = 'galleries' | 'backup' | 'admin';
+type GalleryFilter = 'all' | 'submitted' | 'active';
+
+export function DashboardPage() {
+  const initialSession = getInMemorySession();
+  const [signedInEmail, setSignedInEmail] = useState<string>(initialSession.email);
+  const [emailInput, setEmailInput] = useState(initialSession.email);
+  const [checking, setChecking] = useState(true);
+  const [accessState, setAccessState] = useState<{
+    checkedEmail: string;
+    approved: boolean;
+    isAdmin: boolean;
+  } | null>(null);
+  const [superAdminEmail, setSuperAdminEmail] = useState(getActiveSuperAdminEmailSync());
+
+  const [activeTab, setActiveTab] = useState<DashboardTab>('galleries');
+
+  // Studio & Galleries State
+  const [studioName, setStudioName] = useState('');
+  const [whatsappNumber, setWhatsappNumber] = useState('');
+  const [clientName, setClientName] = useState('');
+  const [driveUrl, setDriveUrl] = useState('');
+  const [targetCount, setTargetCount] = useState('');
+  const [testLoading, setTestLoading] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    source?: string;
+    count?: number;
+    previews?: DriveTestPhoto[];
+  } | null>(null);
+  const [createError, setCreateError] = useState('');
+  const [creating, setCreating] = useState(false);
+
+  const [galleries, setGalleries] = useState<GalleryRecord[]>([]);
+  const [gallerySearch, setGallerySearch] = useState('');
+  const [galleryFilter, setGalleryFilter] = useState<GalleryFilter>('all');
+  const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
+  const [copiedFilenamesSlug, setCopiedFilenamesSlug] = useState<string | null>(null);
+  const [confirmDeleteSlug, setConfirmDeleteSlug] = useState<string | null>(null);
+  const [syncingSlug, setSyncingSlug] = useState<string | null>(null);
+  const [editingGallery, setEditingGallery] = useState<GalleryRecord | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+
+  // Admin state
+  const [approvedEmails, setApprovedEmails] = useState<ApprovedEmailRecord[]>([]);
+  const [galleryCounts, setGalleryCounts] = useState<Record<string, number>>({});
+
+  // Backup state
+  const [backupNotice, setBackupNotice] = useState('');
+  const sqliteInputRef = useRef<HTMLInputElement | null>(null);
+  const jsonInputRef = useRef<HTMLInputElement | null>(null);
+
+  const extractedFolderId = useMemo(() => extractDriveFolderId(driveUrl), [driveUrl]);
+
+  const filteredGalleries = useMemo(() => {
+    const q = gallerySearch.trim().toLowerCase();
+    return galleries.filter((g) => {
+      if (galleryFilter === 'submitted' && !g.submittedAt) return false;
+      if (galleryFilter === 'active' && g.submittedAt) return false;
+      if (!q) return true;
+      return (
+        g.clientName.toLowerCase().includes(q) ||
+        g.studioName.toLowerCase().includes(q) ||
+        g.slug.toLowerCase().includes(q)
+      );
+    });
+  }, [galleries, galleryFilter, gallerySearch]);
+
+  const loadWorkspaceData = useCallback(async (email: string, isAdmin: boolean) => {
+    const profile = await getStudioProfile(email);
+    setStudioName(profile.studioName || '');
+    setWhatsappNumber(profile.whatsappNumber || '');
+
+    // Pull server galleries & selections so cross-device updates stay fresh
+    try {
+      const serverGalRes = await fetch('/api/galleries', {
+        headers: { ...getAuthHeaders() },
+      });
+      if (serverGalRes.ok) {
+        const data = (await serverGalRes.json()) as { galleries?: GalleryRecord[] };
+        if (Array.isArray(data.galleries)) {
+          for (const g of data.galleries) {
+            await saveGallery({
+              ...g,
+              whatsappNumber: g.whatsappNumber || '',
+            });
+            const selRes = await fetch(`/api/selections?slug=${encodeURIComponent(g.slug)}`);
+            if (selRes.ok) {
+              const selData = (await selRes.json()) as {
+                selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+              };
+              if (Array.isArray(selData.selections) && selData.selections.length > 0) {
+                await replaceSelections(g.slug, selData.selections);
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Offline fallback to local WASM SQLite
+    }
+
+    const list = await listGalleries(isAdmin ? undefined : email);
+    setGalleries(list);
+
+    if (isAdmin) {
+      let serverAllowlistLoaded = false;
+      let serverCounts: Record<string, number> = {};
+      try {
+        const res = await fetch('/api/admin/allowlist', {
+          headers: { ...getAuthHeaders() },
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            allowlist?: Array<{
+              email: string;
+              studioName: string;
+              enabled: boolean;
+              isAdmin: boolean;
+              createdAt: string;
+            }>;
+            galleryCounts?: Record<string, number>;
+          };
+          if (Array.isArray(data.allowlist)) {
+            await replaceApprovedEmails(data.allowlist);
+            serverAllowlistLoaded = true;
+          }
+          if (data.galleryCounts) {
+            serverCounts = data.galleryCounts;
+          }
+        }
+      } catch {
+        // Offline fallback
+      }
+
+      const [emails, localCounts] = await Promise.all([
+        listApprovedEmails(),
+        getGalleryCountsByEmail(),
+      ]);
+      const mergedCounts: Record<string, number> = { ...localCounts };
+      for (const [k, v] of Object.entries(serverCounts)) {
+        mergedCounts[k] = Math.max(mergedCounts[k] || 0, v);
+      }
+      if (!serverAllowlistLoaded) {
+        setApprovedEmails(emails);
+      } else {
+        setApprovedEmails(emails);
+      }
+      setGalleryCounts(mergedCounts);
+    }
+  }, []);
+
+  const verifyEmail = useCallback(
+    async (rawEmail: string) => {
+      const normalized = rawEmail.trim().toLowerCase();
+      if (!normalized || !isValidEmail(normalized)) {
+        setAccessState(null);
+        setChecking(false);
+        return;
+      }
+      setChecking(true);
+      await getWasmDb();
+      const admin = getActiveSuperAdminEmailSync();
+      setSuperAdminEmail(admin);
+
+      let approved = false;
+      let isAdmin = false;
+
+      // Primary check via server session endpoint (issues in-memory Bearer token)
+      try {
+        const authRes = await fetch('/api/auth/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: normalized }),
+        });
+        if (authRes.ok) {
+          const data = (await authRes.json()) as {
+            approved?: boolean;
+            isAdmin?: boolean;
+            token?: string;
+            superAdminEmail?: string;
+          };
+          if (data.superAdminEmail) {
+            setSuperAdminEmail(data.superAdminEmail);
+          }
+          if (data.approved && data.token) {
+            approved = true;
+            isAdmin = Boolean(data.isAdmin);
+            setInMemorySession(normalized, data.token);
+          } else {
+            approved = false;
+            isAdmin = false;
+            clearInMemorySession();
+          }
+        } else {
+          const localRes = await checkEmailAccess(normalized);
+          approved = localRes.approved;
+          isAdmin = localRes.isAdmin;
+        }
+      } catch {
+        const localRes = await checkEmailAccess(normalized);
+        approved = localRes.approved;
+        isAdmin = localRes.isAdmin;
+      }
+
+      setAccessState({
+        checkedEmail: normalized,
+        approved,
+        isAdmin,
+      });
+
+      if (approved) {
+        setSignedInEmail(normalized);
+        await loadWorkspaceData(normalized, isAdmin);
+      } else {
+        setSignedInEmail('');
+      }
+      setChecking(false);
+    },
+    [loadWorkspaceData]
+  );
+
+  useEffect(() => {
+    if (signedInEmail) {
+      verifyEmail(signedInEmail);
+    } else {
+      getWasmDb().then(() => {
+        setSuperAdminEmail(getActiveSuperAdminEmailSync());
+        setChecking(false);
+      });
+    }
+  }, [signedInEmail, verifyEmail]);
+
+  const handleSignInSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await verifyEmail(emailInput);
+  };
+
+  const handleSignOut = () => {
+    clearInMemorySession();
+    setSignedInEmail('');
+    setAccessState(null);
+    setEmailInput('');
+    setActiveTab('galleries');
+  };
+
+  const handleTestFolder = async (useSample = false) => {
+    const folderId = useSample ? 'demo' : extractedFolderId;
+    if (!folderId) {
+      setTestResult({
+        ok: false,
+        message: 'Paste a valid Google Drive folder URL or ID (or click Use Sample Folder).',
+      });
+      return;
+    }
+
+    setTestLoading(true);
+    setTestResult(null);
+    try {
+      const url = `/api/drive-files?folderId=${encodeURIComponent(folderId)}${
+        useSample ? '&sample=1' : ''
+      }`;
+      const res = await fetch(url);
+      const data = (await res.json()) as {
+        error?: string;
+        source?: string;
+        notice?: string;
+        files?: DriveTestPhoto[];
+      };
+
+      if (!res.ok) {
+        setTestResult({
+          ok: false,
+          message: data.error || 'Unable to verify Google Drive folder.',
+        });
+      } else {
+        const files = data.files || [];
+        setTestResult({
+          ok: true,
+          source: data.source,
+          count: files.length,
+          previews: files.slice(0, 4),
+          message:
+            data.source === 'sample-fallback'
+              ? `Ready with ${files.length} sample proof images (${
+                  data.notice || 'sample fallback mode'
+                }).`
+              : `Verified ${files.length} images from Google Drive folder.`,
+        });
+      }
+    } catch {
+      setTestResult({
+        ok: false,
+        message: 'Network error testing folder endpoint.',
+      });
+    } finally {
+      setTestLoading(false);
+    }
+  };
+
+  const handleCreateGallery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreateError('');
+    if (!accessState?.approved) return;
+
+    const cleanStudio = studioName.trim();
+    const cleanClient = clientName.trim();
+    const folderId = extractedFolderId;
+
+    if (!cleanStudio || !cleanClient) {
+      setCreateError('Please enter both your Studio Name and Client / Event Name.');
+      return;
+    }
+    if (!folderId) {
+      setCreateError('Enter a valid Google Drive Folder URL or Folder ID (or "demo").');
+      return;
+    }
+
+    setCreating(true);
+    try {
+      const parsedTarget = targetCount.trim() ? Number(targetCount.trim()) : null;
+      const validTarget =
+        parsedTarget !== null && Number.isFinite(parsedTarget) && parsedTarget > 0
+          ? Math.round(parsedTarget)
+          : null;
+
+      const slug = slugify(cleanClient);
+      const now = new Date().toISOString();
+      const gallery: GalleryRecord = {
+        id: `gal_${Date.now()}`,
+        slug,
+        ownerEmail: accessState.checkedEmail,
+        studioName: cleanStudio,
+        clientName: cleanClient,
+        driveFolderId: folderId,
+        driveFolderUrl:
+          driveUrl.trim() || `https://drive.google.com/drive/folders/${folderId}`,
+        targetCount: validTarget,
+        createdAt: now,
+        submittedAt: null,
+        whatsappNumber: whatsappNumber.trim(),
+      };
+
+      await saveStudioProfile(accessState.checkedEmail, cleanStudio, whatsappNumber.trim());
+      await saveGallery(gallery);
+
+      await fetch('/api/galleries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        body: JSON.stringify(gallery),
+      }).catch(() => {});
+
+      setClientName('');
+      setDriveUrl('');
+      setTargetCount('');
+      setTestResult(null);
+
+      await loadWorkspaceData(accessState.checkedEmail, accessState.isAdmin);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleSaveEditGallery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingGallery || !accessState?.approved) return;
+    const folderId = extractDriveFolderId(editingGallery.driveFolderUrl);
+    if (!folderId) return;
+
+    setEditSaving(true);
+    try {
+      const updated: GalleryRecord = {
+        ...editingGallery,
+        driveFolderId: folderId,
+        studioName: editingGallery.studioName.trim(),
+        clientName: editingGallery.clientName.trim(),
+      };
+      await saveGallery(updated);
+      await fetch('/api/galleries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        body: JSON.stringify(updated),
+      }).catch(() => {});
+
+      setEditingGallery(null);
+      await loadWorkspaceData(accessState.checkedEmail, accessState.isAdmin);
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const handleCopyLink = async (slug: string) => {
+    const shareUrl = `${window.location.origin}/g/${slug}`;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+    } catch {
+      // ignore
+    }
+    setCopiedSlug(slug);
+    setTimeout(() => setCopiedSlug((curr) => (curr === slug ? null : curr)), 2000);
+  };
+
+  const handleCopyFilenames = async (slug: string) => {
+    await handleSyncGallerySelections(slug);
+    const rows = await getSelections(slug);
+    if (rows.length === 0) return;
+    const names = rows.map((r) => r.filename).join(', ');
+    try {
+      await navigator.clipboard.writeText(names);
+    } catch {
+      // ignore
+    }
+    setCopiedFilenamesSlug(slug);
+    setTimeout(() => setCopiedFilenamesSlug((curr) => (curr === slug ? null : curr)), 2000);
+  };
+
+  const handleSyncGallerySelections = async (slug: string) => {
+    setSyncingSlug(slug);
+    try {
+      const res = await fetch(`/api/selections?slug=${encodeURIComponent(slug)}`);
+      if (res.ok) {
+        const data = (await res.json()) as {
+          selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+        };
+        if (Array.isArray(data.selections) && data.selections.length > 0) {
+          await replaceSelections(slug, data.selections);
+          if (accessState) {
+            const list = await listGalleries(
+              accessState.isAdmin ? undefined : accessState.checkedEmail
+            );
+            setGalleries(list);
+          }
+        }
+      }
+    } finally {
+      setSyncingSlug(null);
+    }
+  };
+
+  const handleDownloadCsv = async (slug: string) => {
+    try {
+      const res = await fetch(`/api/selections?slug=${encodeURIComponent(slug)}`);
+      if (res.ok) {
+        const data = (await res.json()) as {
+          selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+        };
+        if (Array.isArray(data.selections) && data.selections.length > 0) {
+          await replaceSelections(slug, data.selections);
+        }
+      }
+    } catch {
+      // Continue with local WASM SQLite selections
+    }
+
+    const rows = await getSelections(slug);
+    downloadSelectionsCsv(
+      slug,
+      rows.map((r) => ({
+        filename: r.filename,
+        drive_file_id: r.driveFileId,
+        selected_at: r.selectedAt,
+      }))
+    );
+  };
+
+  const handleDeleteGallery = async (slug: string) => {
+    await deleteGalleryBySlug(slug);
+    await fetch(`/api/galleries/${encodeURIComponent(slug)}`, {
+      method: 'DELETE',
+      headers: { ...getAuthHeaders() },
+    }).catch(() => {});
+    setConfirmDeleteSlug(null);
+    if (accessState) {
+      await loadWorkspaceData(accessState.checkedEmail, accessState.isAdmin);
+    }
+  };
+
+  const handleExportSqlite = async () => {
+    const bytes = await exportSqliteBinary();
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy.buffer], { type: 'application/x-sqlite3' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `axiozent-pick-${new Date().toISOString().slice(0, 10)}.sqlite`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    setBackupNotice('Downloaded SQLite binary backup.');
+  };
+
+  const handleExportJson = async () => {
+    const json = await exportJsonBackup();
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `axiozent-pick-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    setBackupNotice('Downloaded full JSON backup.');
+  };
+
+  const handleImportSqlite = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      await importSqliteBinary(new Uint8Array(buf));
+      setBackupNotice('Restored SQLite WASM database from file.');
+      if (accessState) {
+        await loadWorkspaceData(accessState.checkedEmail, accessState.isAdmin);
+      }
+    } catch {
+      setBackupNotice('Could not restore SQLite file. Ensure it is a valid .sqlite backup.');
+    } finally {
+      if (sqliteInputRef.current) sqliteInputRef.current.value = '';
+    }
+  };
+
+  const handleImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const summary = await importJsonBackup(text);
+      setBackupNotice(
+        `Restored ${summary.galleries} galleries and ${summary.emails} approved emails from JSON.`
+      );
+      if (accessState) {
+        await loadWorkspaceData(accessState.checkedEmail, accessState.isAdmin);
+      }
+    } catch {
+      setBackupNotice('Could not restore JSON backup. Ensure it matches the exported format.');
+    } finally {
+      if (jsonInputRef.current) jsonInputRef.current.value = '';
+    }
+  };
+
+  if (checking) {
+    return (
+      <main className="mx-auto max-w-4xl px-4 py-16 pb-24 sm:px-6 md:pb-32">
+        <div className="rounded-[24px] border border-[#DCE6F0] bg-white p-8 dark:border-[#263B55] dark:bg-[#101E35]">
+          <div className="h-6 w-48 animate-pulse rounded bg-[#EAF4FA] dark:bg-[#263B55]" />
+          <div className="mt-4 h-4 w-72 animate-pulse rounded bg-[#F5F8FC] dark:bg-[#0B1425]" />
+        </div>
+      </main>
+    );
+  }
+
+  // Gate 1: Sign-in screen
+  if (!accessState) {
+    return (
+      <main className="mx-auto max-w-xl px-4 py-16 pb-24 sm:px-6 md:pb-32">
+        <div className="rounded-[24px] border border-[#DCE6F0] bg-white p-7 shadow-sm dark:border-[#263B55] dark:bg-[#101E35] sm:p-9">
+          <p className="text-xs font-medium text-[#24517D] dark:text-[#00C8F0]">
+            Studio Access
+          </p>
+          <h1 className="mt-2 font-display text-2xl font-bold tracking-tight text-[#101E35] dark:text-white sm:text-3xl">
+            Sign in to Studio Dashboard
+          </h1>
+          <p className="mt-2 text-sm leading-relaxed text-[#64748B] dark:text-[#A9BCD1]">
+            Enter your approved photographer email address to create unlimited galleries, connect Google Drive folders, and export client selections.
+          </p>
+
+          <form onSubmit={handleSignInSubmit} className="mt-6 space-y-4">
+            <div>
+              <label
+                htmlFor="studio-email"
+                className="block text-xs font-medium text-[#101E35] dark:text-white"
+              >
+                Studio Email Address
+              </label>
+              <input
+                id="studio-email"
+                type="email"
+                required
+                value={emailInput}
+                onChange={(e) => setEmailInput(e.target.value)}
+                placeholder="studio@axiozent.com"
+                className="mt-1.5 w-full rounded-[12px] border border-[#DCE6F0] bg-[#F5F8FC] px-4 py-3 text-sm text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+              />
+            </div>
+
+            <button
+              type="submit"
+              className="inline-flex min-h-[46px] w-full items-center justify-center rounded-[12px] bg-[#101E35] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425] dark:hover:bg-[#33D6F5]"
+            >
+              Continue with Email
+            </button>
+          </form>
+
+          <div className="mt-6 border-t border-[#DCE6F0] pt-4 text-xs text-[#64748B] dark:border-[#263B55] dark:text-[#A9BCD1]">
+            <p>
+              Pre-approved studio preview:{' '}
+              <button
+                type="button"
+                onClick={() => verifyEmail('studio@axiozent.com')}
+                className="font-mono font-medium text-[#24517D] underline underline-offset-2 hover:text-[#00C8F0] dark:text-[#00C8F0]"
+              >
+                studio@axiozent.com
+              </button>
+            </p>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  // Gate 2: Access Not Enabled screen
+  if (!accessState.approved) {
+    const requestMessage = `Hello Axiozent Team, please enable Studio Dashboard access on Axiozent Pick for my email: ${accessState.checkedEmail}`;
+    const whatsappHref = `https://wa.me/?text=${encodeURIComponent(requestMessage)}`;
+    const mailtoHref = `mailto:${encodeURIComponent(superAdminEmail)}?subject=${encodeURIComponent(
+      'Axiozent Pick Studio Access Request'
+    )}&body=${encodeURIComponent(requestMessage)}`;
+
+    return (
+      <main className="mx-auto max-w-xl px-4 py-16 pb-24 sm:px-6 md:pb-32">
+        <div className="rounded-[24px] border border-[#DCE6F0] bg-white p-7 shadow-sm dark:border-[#263B55] dark:bg-[#101E35] sm:p-9">
+          <div className="inline-flex h-11 w-11 items-center justify-center rounded-[12px] bg-[#F59E0B]/15 text-[#F59E0B]">
+            <ShieldAlert className="h-6 w-6" />
+          </div>
+          <h1 className="mt-4 font-display text-2xl font-bold text-[#101E35] dark:text-white">
+            Access Not Enabled
+          </h1>
+          <p className="mt-2 text-sm leading-relaxed text-[#64748B] dark:text-[#A9BCD1]">
+            The email <span className="font-mono text-[#101E35] dark:text-white">{accessState.checkedEmail}</span> is not yet on the Approved Photographer Emails list. Request studio activation below in one click.
+          </p>
+
+          <div className="mt-6 flex flex-col gap-3 sm:flex-row">
+            <a
+              href={whatsappHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-[12px] bg-[#16A36A] px-4 py-2.5 text-sm font-semibold text-white transition-opacity hover:opacity-90"
+            >
+              <MessageCircle className="h-4 w-4" />
+              <span>Request via WhatsApp</span>
+            </a>
+            <a
+              href={mailtoHref}
+              className="inline-flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-[12px] bg-[#101E35] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425]"
+            >
+              <Mail className="h-4 w-4" />
+              <span>Request via Email</span>
+            </a>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="mt-6 text-xs font-medium text-[#64748B] underline underline-offset-4 hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white"
+          >
+            Sign in with a different email
+          </button>
+        </div>
+      </main>
+    );
+  }
+
+  // Unlocked Studio Dashboard
+  return (
+    <main className="mx-auto max-w-6xl px-4 py-8 pb-24 sm:px-6 md:pb-32">
+      {/* Studio Workspace Header */}
+      <div className="flex flex-col gap-4 border-b border-[#DCE6F0] pb-6 dark:border-[#263B55] md:flex-row md:items-center md:justify-between">
+        <div>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[#64748B] dark:text-[#A9BCD1]">
+            <span className="font-mono text-[#101E35] dark:text-white">
+              {accessState.checkedEmail}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>{accessState.isAdmin ? 'Super Admin' : 'Approved Studio'}</span>
+            <span aria-hidden="true">·</span>
+            <span>Unlimited Free Tier</span>
+          </div>
+          <h1 className="mt-1.5 font-display text-2xl font-bold tracking-tight text-[#101E35] dark:text-white sm:text-3xl">
+            Studio Dashboard
+          </h1>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1 rounded-[12px] border border-[#DCE6F0] bg-[#EAF4FA]/70 p-1 dark:border-[#263B55] dark:bg-[#101E35]">
+            <button
+              type="button"
+              onClick={() => setActiveTab('galleries')}
+              className={`min-h-[38px] rounded-[8px] px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                activeTab === 'galleries'
+                  ? 'bg-white text-[#101E35] shadow-sm dark:bg-[#00C8F0] dark:text-[#0B1425]'
+                  : 'text-[#64748B] hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white'
+              }`}
+            >
+              Galleries
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('backup')}
+              className={`min-h-[38px] rounded-[8px] px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                activeTab === 'backup'
+                  ? 'bg-white text-[#101E35] shadow-sm dark:bg-[#00C8F0] dark:text-[#0B1425]'
+                  : 'text-[#64748B] hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white'
+              }`}
+            >
+              WASM Backup
+            </button>
+            {accessState.isAdmin && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('admin')}
+                className={`min-h-[38px] rounded-[8px] px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                  activeTab === 'admin'
+                    ? 'bg-white text-[#101E35] shadow-sm dark:bg-[#00C8F0] dark:text-[#0B1425]'
+                    : 'text-[#64748B] hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white'
+                }`}
+              >
+                Admin Panel
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] bg-white px-3.5 py-2 text-xs font-medium text-[#64748B] whitespace-nowrap shrink-0 transition-colors hover:text-[#101E35] dark:border-[#263B55] dark:bg-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            <span>Sign Out</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Tab Content */}
+      <div className="mt-8">
+        {activeTab === 'admin' && accessState.isAdmin && (
+          <AdminPanel
+            emails={approvedEmails}
+            galleryCounts={galleryCounts}
+            superAdminEmail={superAdminEmail}
+            onRefresh={() => loadWorkspaceData(accessState.checkedEmail, accessState.isAdmin)}
+          />
+        )}
+
+        {activeTab === 'backup' && (
+          <section className="rounded-[20px] border border-[#DCE6F0] bg-white p-6 dark:border-[#263B55] dark:bg-[#101E35] sm:p-8">
+            <div className="flex items-center gap-2 text-xs font-medium text-[#24517D] dark:text-[#00C8F0]">
+              <Database className="h-4 w-4" />
+              <span>WebAssembly SQLite + IndexedDB</span>
+            </div>
+            <h2 className="mt-2 font-display text-xl font-bold text-[#101E35] dark:text-white">
+              Local Database Backup &amp; Restore
+            </h2>
+            <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[#64748B] dark:text-[#A9BCD1]">
+              All approved emails, studio profiles, galleries, and client selections are stored locally in SQLite WASM persisted to IndexedDB. Export or restore portable backups anytime.
+            </p>
+
+            <div className="mt-6 flex flex-wrap gap-3">
+              <button
+                type="button"
+                onClick={handleExportSqlite}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-[12px] bg-[#101E35] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425]"
+              >
+                <Download className="h-4 w-4" />
+                <span>Download .sqlite Backup</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleExportJson}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-[12px] border border-[#DCE6F0] bg-[#F5F8FC] px-5 py-2.5 text-sm font-semibold text-[#101E35] transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+              >
+                <Download className="h-4 w-4" />
+                <span>Download .json Backup</span>
+              </button>
+
+              <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-[12px] border border-[#DCE6F0] bg-[#F5F8FC] px-5 py-2.5 text-sm font-semibold text-[#101E35] transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white">
+                <Upload className="h-4 w-4" />
+                <span>Restore .sqlite</span>
+                <input
+                  ref={sqliteInputRef}
+                  type="file"
+                  accept=".sqlite,.db,application/x-sqlite3"
+                  onChange={handleImportSqlite}
+                  className="sr-only"
+                />
+              </label>
+
+              <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-[12px] border border-[#DCE6F0] bg-[#F5F8FC] px-5 py-2.5 text-sm font-semibold text-[#101E35] transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white">
+                <Upload className="h-4 w-4" />
+                <span>Restore .json</span>
+                <input
+                  ref={jsonInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={handleImportJson}
+                  className="sr-only"
+                />
+              </label>
+            </div>
+
+            {backupNotice && (
+              <p className="mt-4 text-xs font-medium text-[#16A36A]">{backupNotice}</p>
+            )}
+          </section>
+        )}
+
+        {activeTab === 'galleries' && (
+          <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
+            {/* Left: Create Gallery Form */}
+            <section className="lg:col-span-5">
+              <form
+                onSubmit={handleCreateGallery}
+                className="rounded-[20px] border border-[#DCE6F0] bg-white p-6 dark:border-[#263B55] dark:bg-[#101E35]"
+              >
+                <h2 className="font-display text-lg font-bold text-[#101E35] dark:text-white">
+                  Create Client Gallery
+                </h2>
+                <p className="mt-1 text-xs text-[#64748B] dark:text-[#A9BCD1]">
+                  Link a Google Drive folder to generate a mobile selection URL.
+                </p>
+
+                <div className="mt-5 space-y-4">
+                  <div>
+                    <label className="block text-xs font-medium text-[#101E35] dark:text-white">
+                      Studio Name
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={studioName}
+                      onChange={(e) => setStudioName(e.target.value)}
+                      placeholder="Axiozent Studio"
+                      className="mt-1.5 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3.5 py-2.5 text-sm text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[#101E35] dark:text-white">
+                      Client / Event Name
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={clientName}
+                      onChange={(e) => setClientName(e.target.value)}
+                      placeholder="Maya & Liam — Sunset Portraits"
+                      className="mt-1.5 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3.5 py-2.5 text-sm text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <label className="block text-xs font-medium text-[#101E35] dark:text-white">
+                        Google Drive Folder URL or ID
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDriveUrl('https://drive.google.com/drive/folders/demo');
+                          handleTestFolder(true);
+                        }}
+                        className="text-[11px] font-medium text-[#24517D] hover:underline dark:text-[#00C8F0]"
+                      >
+                        Use Sample Folder
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      required
+                      value={driveUrl}
+                      onChange={(e) => setDriveUrl(e.target.value)}
+                      placeholder="https://drive.google.com/drive/folders/1AbCdEf..."
+                      className="mt-1.5 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3.5 py-2.5 font-mono text-xs text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                    />
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono text-[11px] text-[#64748B] dark:text-[#A9BCD1]">
+                        {extractedFolderId
+                          ? `Folder ID: ${extractedFolderId}`
+                          : 'Paste a Drive folder link to extract ID'}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={testLoading}
+                        onClick={() => handleTestFolder(false)}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-[8px] border border-[#DCE6F0] bg-[#EAF4FA] px-3 py-1 text-xs font-semibold text-[#101E35] whitespace-nowrap transition-colors hover:bg-[#D9F6FF] disabled:opacity-50 dark:border-[#263B55] dark:bg-[#0B1425] dark:text-[#00C8F0]"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        <span>{testLoading ? 'Testing...' : 'Test Folder'}</span>
+                      </button>
+                    </div>
+
+                    {testResult && (
+                      <div
+                        className={`mt-3 rounded-[12px] border p-3 text-xs ${
+                          testResult.ok
+                            ? 'border-[#16A36A]/30 bg-[#16A36A]/10 text-[#101E35] dark:text-white'
+                            : 'border-[#E5484D]/30 bg-[#E5484D]/10 text-[#E5484D]'
+                        }`}
+                      >
+                        <p className="font-medium">{testResult.message}</p>
+                        {testResult.previews && testResult.previews.length > 0 && (
+                          <div className="mt-2.5 grid grid-cols-4 gap-1.5">
+                            {testResult.previews.map((img) => (
+                              <img
+                                key={img.id}
+                                src={img.thumbnailUrl}
+                                alt={img.name}
+                                className="aspect-square w-full rounded-[6px] object-cover"
+                                referrerPolicy="no-referrer"
+                              />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-xs font-medium text-[#101E35] dark:text-white">
+                        Selection Target (Optional)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10000}
+                        value={targetCount}
+                        onChange={(e) => setTargetCount(e.target.value)}
+                        placeholder="e.g. 50"
+                        className="mt-1.5 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3.5 py-2.5 font-mono text-sm text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-[#101E35] dark:text-white">
+                        Studio WhatsApp (Optional)
+                      </label>
+                      <input
+                        type="tel"
+                        value={whatsappNumber}
+                        onChange={(e) => setWhatsappNumber(e.target.value)}
+                        placeholder="+15551234567"
+                        className="mt-1.5 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3.5 py-2.5 font-mono text-sm text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {createError && (
+                  <p className="mt-4 text-xs font-medium text-[#E5484D]">{createError}</p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={creating}
+                  className="mt-6 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#101E35] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#24517D] disabled:opacity-60 dark:bg-[#00C8F0] dark:text-[#0B1425] dark:hover:bg-[#33D6F5]"
+                >
+                  <Plus className="h-4 w-4" />
+                  <span>{creating ? 'Creating Gallery...' : 'Create Shareable Gallery'}</span>
+                </button>
+              </form>
+            </section>
+
+            {/* Right: Galleries List */}
+            <section className="lg:col-span-7">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <h2 className="font-display text-lg font-bold text-[#101E35] dark:text-white">
+                  Studio Galleries ({filteredGalleries.length})
+                </h2>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B] dark:text-[#A9BCD1]" />
+                    <input
+                      type="search"
+                      value={gallerySearch}
+                      onChange={(e) => setGallerySearch(e.target.value)}
+                      placeholder="Search client..."
+                      className="w-40 rounded-[8px] border border-[#DCE6F0] bg-white py-1.5 pl-8 pr-2.5 text-xs text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#101E35] dark:text-white"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1 rounded-[10px] border border-[#DCE6F0] bg-[#EAF4FA]/70 p-0.5 dark:border-[#263B55] dark:bg-[#101E35]">
+                    {(['all', 'active', 'submitted'] as const).map((tab) => (
+                      <button
+                        key={tab}
+                        type="button"
+                        onClick={() => setGalleryFilter(tab)}
+                        className={`rounded-[7px] px-2.5 py-1 text-[11px] font-semibold capitalize transition-colors ${
+                          galleryFilter === tab
+                            ? 'bg-white text-[#101E35] shadow-sm dark:bg-[#00C8F0] dark:text-[#0B1425]'
+                            : 'text-[#64748B] dark:text-[#A9BCD1]'
+                        }`}
+                      >
+                        {tab === 'active' ? 'In Progress' : tab}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {filteredGalleries.length === 0 ? (
+                <div className="mt-4 rounded-[20px] border border-[#DCE6F0] bg-white p-10 text-center dark:border-[#263B55] dark:bg-[#101E35]">
+                  <p className="font-display text-base font-semibold text-[#101E35] dark:text-white">
+                    {galleries.length === 0 ? 'No galleries created yet' : 'No matching galleries'}
+                  </p>
+                  <p className="mt-1.5 text-sm text-[#64748B] dark:text-[#A9BCD1]">
+                    {galleries.length === 0
+                      ? 'Create your first client gallery on the left using any public Google Drive folder URL or the sample dataset.'
+                      : 'Clear your search or filter to view all galleries.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="mt-4 space-y-4">
+                  {filteredGalleries.map((gal) => {
+                    const count = gal.selectionCount ?? 0;
+                    const isCopied = copiedSlug === gal.slug;
+                    const isCopiedNames = copiedFilenamesSlug === gal.slug;
+                    const isConfirmingDelete = confirmDeleteSlug === gal.slug;
+                    return (
+                      <article
+                        key={gal.slug}
+                        className="rounded-[20px] border border-[#DCE6F0] bg-white p-5 transition-colors dark:border-[#263B55] dark:bg-[#101E35]"
+                      >
+                        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                          <div className="min-w-0">
+                            <h3 className="truncate font-display text-lg font-semibold text-[#101E35] dark:text-white">
+                              {gal.clientName}
+                            </h3>
+                            <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#64748B] dark:text-[#A9BCD1]">
+                              <span>{gal.studioName}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono">/g/{gal.slug}</span>
+                              {gal.submittedAt && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-medium text-[#16A36A]">
+                                    Client Submitted
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="shrink-0 text-left sm:text-right">
+                            <p className="font-mono text-base font-semibold text-[#101E35] dark:text-white tabular-nums">
+                              {count}
+                              {gal.targetCount ? ` / ${gal.targetCount}` : ''} selected
+                            </p>
+                            <p className="mt-0.5 font-mono text-[11px] text-[#64748B] dark:text-[#A9BCD1]">
+                              Drive: {gal.driveFolderId.slice(0, 14)}
+                              {gal.driveFolderId.length > 14 ? '…' : ''}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#DCE6F0] pt-4 dark:border-[#263B55]">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyLink(gal.slug)}
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-1.5 text-xs font-semibold text-[#101E35] whitespace-nowrap transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                          >
+                            {isCopied ? (
+                              <>
+                                <Check className="h-3.5 w-3.5 text-[#16A36A]" />
+                                <span>Copied Link</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3.5 w-3.5" />
+                                <span>Copy Link</span>
+                              </>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadCsv(gal.slug)}
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] bg-[#101E35] px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425]"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span>Download CSV</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleCopyFilenames(gal.slug)}
+                            title="Copy selected filenames for Lightroom / Capture One search"
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] px-3 py-1.5 text-xs font-medium text-[#101E35] whitespace-nowrap transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:text-white dark:hover:bg-[#0B1425]"
+                          >
+                            <FileText className="h-3.5 w-3.5" />
+                            <span>{isCopiedNames ? 'Copied Names' : 'Copy Filenames'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleSyncGallerySelections(gal.slug)}
+                            disabled={syncingSlug === gal.slug}
+                            title="Sync client selections from server"
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] px-2.5 py-1.5 text-xs font-medium text-[#64748B] whitespace-nowrap transition-colors hover:text-[#101E35] dark:border-[#263B55] dark:text-[#A9BCD1] dark:hover:text-white"
+                          >
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 ${
+                                syncingSlug === gal.slug ? 'animate-spin' : ''
+                              }`}
+                            />
+                            <span>Sync</span>
+                          </button>
+
+                          <Link
+                            to={`/g/${gal.slug}`}
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] px-2.5 py-1.5 text-xs font-medium text-[#24517D] whitespace-nowrap transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:text-[#00C8F0] dark:hover:bg-[#0B1425]"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            <span>Open</span>
+                          </Link>
+
+                          <div className="ml-auto flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              aria-label={`Edit ${gal.clientName}`}
+                              onClick={() => setEditingGallery({ ...gal })}
+                              className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center rounded-[10px] border border-[#DCE6F0] text-[#64748B] transition-colors hover:text-[#101E35] dark:border-[#263B55] dark:text-[#A9BCD1] dark:hover:text-white"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+
+                            {isConfirmingDelete ? (
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteGallery(gal.slug)}
+                                  className="min-h-[36px] rounded-[8px] bg-[#E5484D] px-2.5 py-1 text-xs font-semibold text-white"
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteSlug(null)}
+                                  className="min-h-[36px] rounded-[8px] border border-[#DCE6F0] px-2.5 py-1 text-xs font-medium text-[#64748B] dark:border-[#263B55]"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                aria-label={`Delete ${gal.clientName}`}
+                                onClick={() => setConfirmDeleteSlug(gal.slug)}
+                                className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center rounded-[10px] border border-[#DCE6F0] text-[#64748B] transition-colors hover:border-[#E5484D]/40 hover:text-[#E5484D] dark:border-[#263B55] dark:text-[#A9BCD1]"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+      </div>
+
+      {/* Edit Gallery Modal */}
+      {editingGallery && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit gallery settings"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+        >
+          <form
+            onSubmit={handleSaveEditGallery}
+            className="w-full max-w-md rounded-[22px] border border-[#DCE6F0] bg-white p-6 shadow-xl dark:border-[#263B55] dark:bg-[#101E35]"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-lg font-bold text-[#101E35] dark:text-white">
+                Edit Gallery
+              </h3>
+              <button
+                type="button"
+                aria-label="Close edit modal"
+                onClick={() => setEditingGallery(null)}
+                className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-[#64748B] hover:bg-[#EAF4FA] dark:text-[#A9BCD1] dark:hover:bg-[#0B1425]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3.5">
+              <div>
+                <label className="block text-xs font-medium text-[#101E35] dark:text-white">
+                  Studio Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editingGallery.studioName}
+                  onChange={(e) =>
+                    setEditingGallery({ ...editingGallery, studioName: e.target.value })
+                  }
+                  className="mt-1 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-2 text-sm text-[#101E35] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#101E35] dark:text-white">
+                  Client / Event Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editingGallery.clientName}
+                  onChange={(e) =>
+                    setEditingGallery({ ...editingGallery, clientName: e.target.value })
+                  }
+                  className="mt-1 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-2 text-sm text-[#101E35] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#101E35] dark:text-white">
+                  Google Drive Folder URL or ID
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editingGallery.driveFolderUrl}
+                  onChange={(e) =>
+                    setEditingGallery({ ...editingGallery, driveFolderUrl: e.target.value })
+                  }
+                  className="mt-1 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-2 font-mono text-xs text-[#101E35] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#101E35] dark:text-white">
+                    Target Count
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10000}
+                    value={editingGallery.targetCount ?? ''}
+                    onChange={(e) =>
+                      setEditingGallery({
+                        ...editingGallery,
+                        targetCount: e.target.value ? Number(e.target.value) : null,
+                      })
+                    }
+                    className="mt-1 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-2 font-mono text-sm text-[#101E35] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#101E35] dark:text-white">
+                    Studio WhatsApp
+                  </label>
+                  <input
+                    type="tel"
+                    value={editingGallery.whatsappNumber}
+                    onChange={(e) =>
+                      setEditingGallery({ ...editingGallery, whatsappNumber: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-2 font-mono text-sm text-[#101E35] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-6 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setEditingGallery(null)}
+                className="min-h-[40px] rounded-[10px] border border-[#DCE6F0] px-4 py-2 text-xs font-semibold text-[#64748B] dark:border-[#263B55] dark:text-[#A9BCD1]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={editSaving}
+                className="min-h-[40px] rounded-[10px] bg-[#101E35] px-4 py-2 text-xs font-semibold text-white dark:bg-[#00C8F0] dark:text-[#0B1425]"
+              >
+                {editSaving ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </main>
+  );
+}

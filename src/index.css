@@ -1,0 +1,70 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --axz-midnight: #101E35;
+    --axz-cyan: #00C8F0;
+    --axz-steel: #24517D;
+    --axz-ice: #EAF4FA;
+    --axz-cloud: #F5F8FC;
+    --axz-white: #FFFFFF;
+    --axz-border: #DCE6F0;
+    --axz-muted: #64748B;
+  }
+
+  .dark {
+    --axz-midnight: #FFFFFF;
+    --axz-cyan: #00C8F0;
+    --axz-steel: #24517D;
+    --axz-ice: #101E35;
+    --axz-cloud: #0B1425;
+    --axz-white: #101E35;
+    --axz-border: #263B55;
+    --axz-muted: #A9BCD1;
+  }
+
+  html {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: 'Space Grotesk', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  .font-creative {
+    font-family: 'Unbounded', 'Space Grotesk', sans-serif;
+  }
+
+  .font-mono {
+    font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.axz-brand-gradient {
+  background: linear-gradient(135deg, #101E35 0%, #24517D 55%, #00C8F0 100%);
+}
+
+.axz-surface-gradient {
+  background: linear-gradient(135deg, #EAF4FA 0%, #FFFFFF 55%, #D9F6FF 100%);
+}
+
+.dark .axz-surface-gradient {
+  background: linear-gradient(135deg, #0B1425 0%, #101E35 55%, #162B47 100%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,829 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useParams } from 'react-router-dom';
+import {
+  ArrowLeft,
+  ArrowUp,
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Grid2x2,
+  Grid3x3,
+  Image as ImageIcon,
+  MessageCircle,
+  Search,
+  Send,
+  X,
+} from 'lucide-react';
+import {
+  type GalleryRecord,
+  getGalleryBySlug,
+  getSelections,
+  getWasmDb,
+  markGallerySubmitted,
+  replaceSelections,
+  saveGallery,
+  toggleSelection,
+} from '../lib/wasmDb';
+import { InGridAdCard, SubmissionRectAd } from '../components/AdSlot';
+import { downloadSelectionsCsv } from '../lib/csvExport';
+
+interface DrivePhoto {
+  id: string;
+  name: string;
+  mimeType: string;
+  thumbnailUrl: string;
+  previewUrl: string;
+}
+
+export function GalleryViewPage() {
+  const { slug = '' } = useParams<{ slug: string }>();
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [gallery, setGallery] = useState<GalleryRecord | null>(null);
+  const [photos, setPhotos] = useState<DrivePhoto[]>([]);
+  const [selectedMap, setSelectedMap] = useState<
+    Record<string, { filename: string; selectedAt: string }>
+  >({});
+  const [filter, setFilter] = useState<'all' | 'selected'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [compactGrid, setCompactGrid] = useState(false);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [submittedScreen, setSubmittedScreen] = useState(false);
+  const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
+  const [showScrollTop, setShowScrollTop] = useState(false);
+  const [syncNotice, setSyncNotice] = useState('');
+
+  const touchStartX = useRef<number | null>(null);
+  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    const onScroll = () => {
+      setShowScrollTop(window.scrollY > 600);
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+
+    async function loadAll() {
+      setLoading(true);
+      setErrorMsg('');
+      setSubmittedScreen(false);
+      await getWasmDb();
+
+      let gal = await getGalleryBySlug(slug);
+      let serverSelections: Array<{
+        filename: string;
+        drive_file_id: string;
+        selected_at: string;
+      }> = [];
+
+      try {
+        const res = await fetch(`/api/galleries/${encodeURIComponent(slug)}`);
+        if (res.ok) {
+          const data = (await res.json()) as {
+            gallery: GalleryRecord;
+            selections?: Array<{
+              filename: string;
+              drive_file_id: string;
+              selected_at: string;
+            }>;
+          };
+          if (data.gallery) {
+            gal = {
+              ...data.gallery,
+              whatsappNumber: data.gallery.whatsappNumber || '',
+            };
+            await saveGallery(gal);
+            if (Array.isArray(data.selections) && data.selections.length > 0) {
+              serverSelections = data.selections;
+            }
+          }
+        }
+      } catch {
+        // Fallback to local WASM SQLite record
+      }
+
+      if (!gal) {
+        if (active) {
+          setErrorMsg('This gallery link was not found or has been removed.');
+          setLoading(false);
+        }
+        return;
+      }
+
+      const localSelections = await getSelections(slug);
+      if (localSelections.length === 0 && serverSelections.length > 0) {
+        await replaceSelections(slug, serverSelections);
+      }
+
+      const finalSelections = await getSelections(slug);
+      const map: Record<string, { filename: string; selectedAt: string }> = {};
+      for (const s of finalSelections) {
+        map[s.driveFileId] = { filename: s.filename, selectedAt: s.selectedAt };
+      }
+
+      try {
+        const driveRes = await fetch(
+          `/api/drive-files?folderId=${encodeURIComponent(gal.driveFolderId)}`
+        );
+        const driveData = (await driveRes.json()) as {
+          error?: string;
+          files?: DrivePhoto[];
+        };
+        if (!driveRes.ok) {
+          if (active) {
+            setGallery(gal);
+            setSelectedMap(map);
+            setErrorMsg(
+              driveData.error || 'Could not load photos from Google Drive folder.'
+            );
+            setLoading(false);
+          }
+          return;
+        }
+        if (active) {
+          setGallery(gal);
+          setSelectedMap(map);
+          setPhotos(driveData.files || []);
+          setLoading(false);
+        }
+      } catch {
+        if (active) {
+          setGallery(gal);
+          setSelectedMap(map);
+          setErrorMsg('Unable to reach photo server. Please check your connection.');
+          setLoading(false);
+        }
+      }
+    }
+
+    loadAll();
+    return () => {
+      active = false;
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+    };
+  }, [slug]);
+
+  const selectedCount = useMemo(() => Object.keys(selectedMap).length, [selectedMap]);
+
+  const displayedPhotos = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return photos.filter((p) => {
+      if (filter === 'selected' && !selectedMap[p.id]) return false;
+      if (q && !p.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [filter, photos, searchQuery, selectedMap]);
+
+  const scheduleAutoSync = useCallback(
+    (
+      gallerySlug: string,
+      nextMap: Record<string, { filename: string; selectedAt: string }>
+    ) => {
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+      setSyncNotice('Saving...');
+      syncTimerRef.current = setTimeout(async () => {
+        const rows = Object.entries(nextMap).map(([driveId, info]) => ({
+          filename: info.filename,
+          drive_file_id: driveId,
+          selected_at: info.selectedAt,
+        }));
+        try {
+          await fetch('/api/selections', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slug: gallerySlug,
+              selections: rows,
+              submitted: false,
+            }),
+          });
+          setSyncNotice('Saved');
+          setTimeout(() => setSyncNotice(''), 1500);
+        } catch {
+          setSyncNotice('Saved locally');
+          setTimeout(() => setSyncNotice(''), 1500);
+        }
+      }, 650);
+    },
+    []
+  );
+
+  const handleTogglePhoto = useCallback(
+    async (photo: DrivePhoto) => {
+      if (!gallery) return;
+      const nowSelected = await toggleSelection(gallery.slug, {
+        id: photo.id,
+        name: photo.name,
+      });
+      setSelectedMap((prev) => {
+        const next = { ...prev };
+        if (nowSelected) {
+          next[photo.id] = {
+            filename: photo.name,
+            selectedAt: new Date().toISOString(),
+          };
+        } else {
+          delete next[photo.id];
+        }
+        scheduleAutoSync(gallery.slug, next);
+        return next;
+      });
+    },
+    [gallery, scheduleAutoSync]
+  );
+
+  // Lightbox keyboard shortcuts
+  useEffect(() => {
+    if (lightboxIndex === null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLightboxIndex(null);
+      } else if (e.key === 'ArrowRight') {
+        setLightboxIndex((i) =>
+          i !== null && i < displayedPhotos.length - 1 ? i + 1 : i
+        );
+      } else if (e.key === 'ArrowLeft') {
+        setLightboxIndex((i) => (i !== null && i > 0 ? i - 1 : i));
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        const photo = displayedPhotos[lightboxIndex];
+        if (photo) {
+          handleTogglePhoto(photo);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxIndex, displayedPhotos, handleTogglePhoto]);
+
+  const handleSubmitSelection = async () => {
+    if (!gallery || selectedCount === 0) return;
+    setSubmitting(true);
+    try {
+      const now = new Date().toISOString();
+      const rows = Object.entries(selectedMap).map(([driveId, info]) => ({
+        filename: info.filename,
+        drive_file_id: driveId,
+        selected_at: info.selectedAt,
+      }));
+
+      await markGallerySubmitted(gallery.slug, now);
+      await fetch('/api/selections', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slug: gallery.slug,
+          selections: rows,
+          submitted: true,
+        }),
+      }).catch(() => {});
+
+      setGallery((g) => (g ? { ...g, submittedAt: now } : g));
+      setSubmittedScreen(true);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleClientCsvDownload = () => {
+    if (!gallery) return;
+    const rows = Object.entries(selectedMap).map(([driveId, info]) => ({
+      filename: info.filename,
+      drive_file_id: driveId,
+      selected_at: info.selectedAt,
+    }));
+    downloadSelectionsCsv(gallery.slug, rows);
+  };
+
+  if (loading) {
+    return (
+      <main className="mx-auto max-w-6xl px-4 py-8 pb-24 sm:px-6 md:pb-32">
+        <div className="h-7 w-56 animate-pulse rounded bg-[#EAF4FA] dark:bg-[#263B55]" />
+        <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
+          {Array.from({ length: 8 }).map((_, idx) => (
+            <div
+              key={idx}
+              className="aspect-[4/3] animate-pulse rounded-[16px] bg-[#EAF4FA] dark:bg-[#101E35]"
+            />
+          ))}
+        </div>
+      </main>
+    );
+  }
+
+  if (errorMsg || !gallery) {
+    return (
+      <main className="mx-auto max-w-xl px-4 py-16 pb-24 text-center sm:px-6 md:pb-32">
+        <div className="rounded-[24px] border border-[#DCE6F0] bg-white p-8 dark:border-[#263B55] dark:bg-[#101E35]">
+          <h1 className="font-display text-2xl font-bold text-[#101E35] dark:text-white">
+            Gallery Unavailable
+          </h1>
+          <p className="mt-2 text-sm text-[#64748B] dark:text-[#A9BCD1]">{errorMsg}</p>
+          <Link
+            to="/"
+            className="mt-6 inline-flex min-h-[44px] items-center gap-2 rounded-[12px] bg-[#101E35] px-5 py-2.5 text-sm font-semibold text-white dark:bg-[#00C8F0] dark:text-[#0B1425]"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            <span>Back to Home</span>
+          </Link>
+        </div>
+      </main>
+    );
+  }
+
+  if (submittedScreen) {
+    const selectedFilenames = Object.values(selectedMap)
+      .map((item) => item.filename)
+      .sort();
+    const previewList = selectedFilenames.slice(0, 12).join(', ');
+    const waText = `Hi ${gallery.studioName}, I have submitted my photo selection for "${gallery.clientName}" (${selectedCount} photos selected).\n\nGallery: ${window.location.href}\nFirst picks: ${previewList}${
+      selectedFilenames.length > 12 ? ` (+${selectedFilenames.length - 12} more)` : ''
+    }`;
+    const cleanPhone = (gallery.whatsappNumber || '').replace(/[^0-9]/g, '');
+    const waHref = cleanPhone
+      ? `https://wa.me/${cleanPhone}?text=${encodeURIComponent(waText)}`
+      : `https://wa.me/?text=${encodeURIComponent(waText)}`;
+
+    return (
+      <main className="mx-auto max-w-2xl px-4 py-10 pb-24 sm:px-6 md:pb-32">
+        <div className="rounded-[24px] border border-[#DCE6F0] bg-white p-6 text-center shadow-sm dark:border-[#263B55] dark:bg-[#101E35] sm:p-9">
+          <div className="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-full bg-[#16A36A]/15 text-[#16A36A]">
+            <CheckCircle2 className="h-7 w-7" />
+          </div>
+          <h1 className="mt-4 font-display text-2xl font-bold text-[#101E35] dark:text-white sm:text-3xl">
+            Selection Submitted
+          </h1>
+          <p className="mt-2 text-sm text-[#64748B] dark:text-[#A9BCD1]">
+            <span className="font-semibold text-[#101E35] dark:text-white">
+              {selectedCount} photo{selectedCount === 1 ? '' : 's'}
+            </span>{' '}
+            recorded for <span className="font-semibold">{gallery.clientName}</span> ·{' '}
+            {gallery.studioName}.
+          </p>
+
+          <div className="my-7">
+            <SubmissionRectAd />
+          </div>
+
+          <div className="flex flex-col gap-3 sm:flex-row sm:justify-center">
+            <a
+              href={waHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[12px] bg-[#16A36A] px-5 py-2.5 text-sm font-semibold text-white transition-opacity hover:opacity-90"
+            >
+              <MessageCircle className="h-4 w-4" />
+              <span>Notify Studio on WhatsApp</span>
+            </a>
+
+            <button
+              type="button"
+              onClick={handleClientCsvDownload}
+              className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[12px] border border-[#DCE6F0] bg-[#F5F8FC] px-5 py-2.5 text-sm font-semibold text-[#101E35] transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+            >
+              <Download className="h-4 w-4" />
+              <span>Download Copy (CSV)</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setSubmittedScreen(false)}
+            className="mt-6 text-xs font-medium text-[#64748B] underline underline-offset-4 hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white"
+          >
+            Return to gallery to review picks
+          </button>
+        </div>
+      </main>
+    );
+  }
+
+  const targetProgress = gallery.targetCount
+    ? Math.min(100, Math.round((selectedCount / gallery.targetCount) * 100))
+    : 0;
+  const activeLightboxPhoto =
+    lightboxIndex !== null ? displayedPhotos[lightboxIndex] ?? null : null;
+
+  return (
+    <main className="mx-auto max-w-6xl px-4 py-6 pb-24 sm:px-6 md:pb-32">
+      {/* Gallery Header & Controls */}
+      <section className="rounded-[20px] border border-[#DCE6F0] bg-white p-5 dark:border-[#263B55] dark:bg-[#101E35] sm:p-6">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-medium text-[#24517D] dark:text-[#00C8F0]">
+              <span>{gallery.studioName}</span>
+              {syncNotice && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono text-[11px] text-[#64748B] dark:text-[#A9BCD1]">
+                    {syncNotice}
+                  </span>
+                </>
+              )}
+            </div>
+            <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-[#101E35] dark:text-white sm:text-3xl">
+              {gallery.clientName}
+            </h1>
+            <p className="mt-1 text-xs text-[#64748B] dark:text-[#A9BCD1]">
+              {photos.length} proofs available · Tap the check circle to select, or tap any photo to inspect fullscreen
+            </p>
+          </div>
+
+          {/* Progress Counter + Filter + Submit */}
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <div className="min-w-[175px] rounded-[12px] border border-[#DCE6F0] bg-[#F5F8FC] px-4 py-2.5 dark:border-[#263B55] dark:bg-[#0B1425]">
+              <div className="flex items-baseline justify-between gap-3">
+                <span className="text-xs text-[#64748B] dark:text-[#A9BCD1]">
+                  {gallery.targetCount && selectedCount >= gallery.targetCount
+                    ? selectedCount === gallery.targetCount
+                      ? 'Target reached'
+                      : `+${selectedCount - gallery.targetCount} over target`
+                    : 'Progress'}
+                </span>
+                <span className="font-mono text-sm font-semibold text-[#101E35] dark:text-white tabular-nums">
+                  {selectedCount}
+                  {gallery.targetCount ? ` / ${gallery.targetCount}` : ''}
+                </span>
+              </div>
+              {gallery.targetCount ? (
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#DCE6F0] dark:bg-[#263B55]">
+                  <div
+                    className={`h-full rounded-full transition-all duration-200 ${
+                      selectedCount >= gallery.targetCount ? 'bg-[#16A36A]' : 'bg-[#00C8F0]'
+                    }`}
+                    style={{ width: `${targetProgress}%` }}
+                  />
+                </div>
+              ) : null}
+            </div>
+
+            <div className="flex items-center gap-1 rounded-[12px] border border-[#DCE6F0] bg-[#EAF4FA]/70 p-1 dark:border-[#263B55] dark:bg-[#0B1425]">
+              <button
+                type="button"
+                onClick={() => {
+                  setFilter('all');
+                  setLightboxIndex(null);
+                }}
+                className={`min-h-[40px] rounded-[8px] px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                  filter === 'all'
+                    ? 'bg-white text-[#101E35] shadow-sm dark:bg-[#00C8F0] dark:text-[#0B1425]'
+                    : 'text-[#64748B] hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white'
+                }`}
+              >
+                All ({photos.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFilter('selected');
+                  setLightboxIndex(null);
+                }}
+                className={`min-h-[40px] rounded-[8px] px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                  filter === 'selected'
+                    ? 'bg-white text-[#101E35] shadow-sm dark:bg-[#00C8F0] dark:text-[#0B1425]'
+                    : 'text-[#64748B] hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white'
+                }`}
+              >
+                Selected ({selectedCount})
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={selectedCount === 0 || submitting}
+              onClick={handleSubmitSelection}
+              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-[12px] bg-[#101E35] px-5 py-2.5 text-sm font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#24517D] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-[#00C8F0] dark:text-[#0B1425] dark:hover:bg-[#33D6F5]"
+            >
+              <Send className="h-4 w-4" />
+              <span>{submitting ? 'Submitting...' : 'Submit Selection'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Secondary Toolbar: Filename search & grid density */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[#DCE6F0] pt-4 dark:border-[#263B55]">
+          <div className="relative flex-1 sm:max-w-xs">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B] dark:text-[#A9BCD1]" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setLightboxIndex(null);
+              }}
+              placeholder="Search filename..."
+              className="w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] py-2 pl-8 pr-3 font-mono text-xs text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setCompactGrid((v) => !v)}
+            aria-label={compactGrid ? 'Switch to comfortable grid' : 'Switch to compact grid'}
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-1.5 text-xs font-medium text-[#101E35] whitespace-nowrap transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+          >
+            {compactGrid ? (
+              <>
+                <Grid2x2 className="h-3.5 w-3.5" />
+                <span>Comfortable</span>
+              </>
+            ) : (
+              <>
+                <Grid3x3 className="h-3.5 w-3.5" />
+                <span>Compact Grid</span>
+              </>
+            )}
+          </button>
+        </div>
+      </section>
+
+      {/* Photo Grid */}
+      {displayedPhotos.length === 0 ? (
+        <div className="mt-6 rounded-[20px] border border-[#DCE6F0] bg-white p-12 text-center dark:border-[#263B55] dark:bg-[#101E35]">
+          <p className="font-display text-lg font-semibold text-[#101E35] dark:text-white">
+            {filter === 'selected'
+              ? 'No photos selected yet'
+              : searchQuery
+                ? 'No matching filenames'
+                : 'No photos found in this folder'}
+          </p>
+          <p className="mt-1.5 text-sm text-[#64748B] dark:text-[#A9BCD1]">
+            {filter === 'selected'
+              ? 'Switch back to All and tap the selection circle on photos you would like to keep.'
+              : searchQuery
+                ? 'Clear your search query to show all photos in this gallery.'
+                : 'Verify that the linked Google Drive folder contains image files.'}
+          </p>
+          {(filter === 'selected' || searchQuery) && (
+            <button
+              type="button"
+              onClick={() => {
+                setFilter('all');
+                setSearchQuery('');
+              }}
+              className="mt-5 inline-flex min-h-[44px] items-center rounded-[12px] bg-[#101E35] px-5 py-2.5 text-sm font-semibold text-white dark:bg-[#00C8F0] dark:text-[#0B1425]"
+            >
+              Show All Photos
+            </button>
+          )}
+        </div>
+      ) : (
+        <section aria-label="Photo proof grid" className="mt-6">
+          <div
+            className={`grid gap-3 lg:gap-4 ${
+              compactGrid
+                ? 'grid-cols-3 sm:grid-cols-4 md:grid-cols-5'
+                : 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4'
+            }`}
+          >
+            {displayedPhotos.map((photo, idx) => {
+              const isSelected = Boolean(selectedMap[photo.id]);
+              const showInGridAd =
+                filter === 'all' && !searchQuery && (idx + 1) % 24 === 0;
+              const isBroken = Boolean(brokenImages[photo.id]);
+
+              return (
+                <React.Fragment key={photo.id}>
+                  <article
+                    className={`group relative overflow-hidden rounded-[16px] border transition-colors ${
+                      isSelected
+                        ? 'border-[#00C8F0] bg-[#EAF4FA]/50 ring-2 ring-[#00C8F0]/50 dark:bg-[#101E35]'
+                        : 'border-[#DCE6F0] bg-white dark:border-[#263B55] dark:bg-[#101E35]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setLightboxIndex(idx)}
+                      aria-label={`Preview ${photo.name}`}
+                      className="relative block aspect-[4/3] w-full overflow-hidden bg-[#EAF4FA] text-left dark:bg-[#0B1425]"
+                    >
+                      {isBroken ? (
+                        <div className="flex h-full w-full flex-col items-center justify-center p-3 text-center text-[#64748B] dark:text-[#A9BCD1]">
+                          <ImageIcon className="h-6 w-6 opacity-60" />
+                          <span className="mt-1.5 truncate font-mono text-[10px]">
+                            {photo.name}
+                          </span>
+                        </div>
+                      ) : (
+                        <img
+                          src={photo.thumbnailUrl}
+                          alt={photo.name}
+                          loading="lazy"
+                          draggable={false}
+                          onContextMenu={(e) => e.preventDefault()}
+                          onError={() =>
+                            setBrokenImages((prev) => ({ ...prev, [photo.id]: true }))
+                          }
+                          className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                          referrerPolicy="no-referrer"
+                        />
+                      )}
+
+                      {/* Subtle Proof Watermark Overlay */}
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 flex items-end justify-start bg-gradient-to-t from-black/55 via-transparent to-transparent p-2.5 select-none"
+                      >
+                        <span className="text-[10px] font-medium tracking-wide text-white/80">
+                          {gallery.studioName}
+                        </span>
+                      </div>
+                    </button>
+
+                    {/* 44x44px Touch Hitbox Selection Toggle */}
+                    <button
+                      type="button"
+                      onClick={() => handleTogglePhoto(photo)}
+                      aria-label={
+                        isSelected ? `Deselect ${photo.name}` : `Select ${photo.name}`
+                      }
+                      aria-pressed={isSelected}
+                      className="absolute right-1 top-1 flex min-h-[44px] min-w-[44px] items-center justify-center"
+                    >
+                      <span
+                        className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                          isSelected
+                            ? 'border-[#00C8F0] bg-[#00C8F0] text-[#0B1425] shadow-sm'
+                            : 'border-white/80 bg-[#101E35]/55 text-white backdrop-blur-sm hover:bg-[#101E35]/80'
+                        }`}
+                      >
+                        <Check className="h-4 w-4 stroke-[2.5]" />
+                      </span>
+                    </button>
+
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-2">
+                      <span className="truncate font-mono text-[11px] text-[#101E35] dark:text-white">
+                        {photo.name}
+                      </span>
+                      {isSelected && (
+                        <span className="shrink-0 text-[11px] font-semibold text-[#24517D] dark:text-[#00C8F0]">
+                          Picked
+                        </span>
+                      )}
+                    </div>
+                  </article>
+
+                  {showInGridAd && (
+                    <InGridAdCard batchNumber={Math.floor((idx + 1) / 24)} />
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </div>
+
+          <div className="mt-8 flex flex-col items-center justify-between gap-4 rounded-[20px] border border-[#DCE6F0] bg-white p-5 dark:border-[#263B55] dark:bg-[#101E35] sm:flex-row">
+            <div>
+              <p className="font-display text-base font-semibold text-[#101E35] dark:text-white">
+                Ready to finalize your selection?
+              </p>
+              <p className="text-xs text-[#64748B] dark:text-[#A9BCD1]">
+                {selectedCount} photo{selectedCount === 1 ? '' : 's'} currently selected
+                {gallery.targetCount ? ` out of ${gallery.targetCount} target` : ''}.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={selectedCount === 0 || submitting}
+              onClick={handleSubmitSelection}
+              className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#101E35] px-6 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#24517D] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-[#00C8F0] dark:text-[#0B1425] sm:w-auto"
+            >
+              <Send className="h-4 w-4" />
+              <span>{submitting ? 'Submitting...' : 'Submit Selection'}</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Jump-to-top button safely above StickyBottomAd */}
+      {showScrollTop && (
+        <button
+          type="button"
+          onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+          aria-label="Scroll back to top"
+          className="fixed bottom-20 right-4 z-20 flex h-11 w-11 items-center justify-center rounded-full border border-[#DCE6F0] bg-white/95 text-[#101E35] shadow-md backdrop-blur-sm transition-transform hover:scale-105 dark:border-[#263B55] dark:bg-[#101E35]/95 dark:text-white md:bottom-28"
+        >
+          <ArrowUp className="h-4 w-4" />
+        </button>
+      )}
+
+      {/* Fullscreen Lightbox Modal with Watermark Overlay, Swipe Gestures & Tap-to-Select */}
+      {activeLightboxPhoto && lightboxIndex !== null && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Fullscreen preview of ${activeLightboxPhoto.name}`}
+          onTouchStart={(e) => {
+            touchStartX.current = e.touches[0]?.clientX ?? null;
+          }}
+          onTouchEnd={(e) => {
+            if (touchStartX.current === null) return;
+            const endX = e.changedTouches[0]?.clientX ?? touchStartX.current;
+            const delta = endX - touchStartX.current;
+            touchStartX.current = null;
+            if (Math.abs(delta) < 45) return;
+            if (delta < 0 && lightboxIndex < displayedPhotos.length - 1) {
+              setLightboxIndex(lightboxIndex + 1);
+            } else if (delta > 0 && lightboxIndex > 0) {
+              setLightboxIndex(lightboxIndex - 1);
+            }
+          }}
+          className="fixed inset-0 z-50 flex flex-col bg-[#0B1425]/96 text-white backdrop-blur-md"
+        >
+          {/* Top Lightbox Bar */}
+          <div className="flex items-center justify-between gap-4 border-b border-white/10 px-4 py-3">
+            <div className="min-w-0">
+              <p className="truncate font-mono text-xs text-white">
+                {activeLightboxPhoto.name}
+              </p>
+              <p className="font-mono text-[11px] text-[#A9BCD1] tabular-nums">
+                {lightboxIndex + 1} of {displayedPhotos.length} · {selectedCount} selected
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label="Close fullscreen preview"
+              onClick={() => setLightboxIndex(null)}
+              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full border border-white/15 bg-white/10 text-white transition-colors hover:bg-white/20"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+
+          {/* Image Stage with Watermark Overlay */}
+          <div className="relative flex flex-1 items-center justify-center overflow-hidden p-3 sm:p-6">
+            <div className="relative flex max-h-full max-w-full items-center justify-center">
+              <img
+                src={activeLightboxPhoto.previewUrl}
+                alt={activeLightboxPhoto.name}
+                draggable={false}
+                onContextMenu={(e) => e.preventDefault()}
+                className="max-h-[72vh] w-auto max-w-full rounded-[12px] object-contain select-none"
+                referrerPolicy="no-referrer"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden select-none"
+              >
+                <span className="-rotate-12 font-display text-xl font-bold tracking-widest text-white/20 sm:text-3xl">
+                  {gallery.studioName} · PROOF
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Bottom Thumb-Zone Lightbox Controls */}
+          <div className="flex items-center justify-between gap-3 border-t border-white/10 bg-[#0B1425] px-4 py-3 sm:justify-center sm:gap-6">
+            <button
+              type="button"
+              disabled={lightboxIndex <= 0}
+              onClick={() => setLightboxIndex((i) => (i !== null && i > 0 ? i - 1 : i))}
+              aria-label="Previous photo"
+              className="inline-flex min-h-[46px] min-w-[46px] items-center justify-center gap-1.5 rounded-[12px] border border-white/15 bg-white/5 px-4 text-xs font-semibold text-white disabled:opacity-35"
+            >
+              <ChevronLeft className="h-5 w-5" />
+              <span className="hidden sm:inline">Prev</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleTogglePhoto(activeLightboxPhoto)}
+              className={`inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-[12px] px-6 text-sm font-semibold transition-colors sm:flex-initial sm:min-w-[200px] ${
+                selectedMap[activeLightboxPhoto.id]
+                  ? 'bg-[#00C8F0] text-[#0B1425]'
+                  : 'border border-white/25 bg-white/10 text-white hover:bg-white/20'
+              }`}
+            >
+              <Check className="h-4 w-4 stroke-[2.5]" />
+              <span>
+                {selectedMap[activeLightboxPhoto.id] ? 'Selected' : 'Select Photo'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={lightboxIndex >= displayedPhotos.length - 1}
+              onClick={() =>
+                setLightboxIndex((i) =>
+                  i !== null && i < displayedPhotos.length - 1 ? i + 1 : i
+                )
+              }
+              aria-label="Next photo"
+              className="inline-flex min-h-[46px] min-w-[46px] items-center justify-center gap-1.5 rounded-[12px] border border-white/15 bg-white/5 px-4 text-xs font-semibold text-white disabled:opacity-35"
+            >
+              <span className="hidden sm:inline">Next</span>
+              <ChevronRight className="h-5 w-5" />
+            </button>
+          </div>
+        </div>
+      )}
+    </main>
+  );
+}

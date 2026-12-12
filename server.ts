@@ -1,0 +1,733 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import dotenv from 'dotenv';
+
+dotenv.config();
+
+const PORT = 3000;
+const ROOT_DIR = process.cwd();
+const DATA_DIR = path.resolve(ROOT_DIR, 'data');
+const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
+const SUPER_ADMIN_EMAIL = (process.env.SUPER_ADMIN_EMAIL || 'photoatsiddhimovies@gmail.com')
+  .trim()
+  .toLowerCase();
+const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+
+interface ServerAllowlistEntry {
+  email: string;
+  studioName: string;
+  enabled: boolean;
+  isAdmin: boolean;
+  createdAt: string;
+}
+
+interface ServerGallery {
+  id: string;
+  slug: string;
+  ownerEmail: string;
+  studioName: string;
+  clientName: string;
+  driveFolderId: string;
+  driveFolderUrl: string;
+  targetCount: number | null;
+  createdAt: string;
+  submittedAt: string | null;
+  whatsappNumber?: string;
+}
+
+interface ServerSelection {
+  filename: string;
+  drive_file_id: string;
+  selected_at: string;
+}
+
+interface StoreData {
+  allowlist: Record<string, ServerAllowlistEntry>;
+  galleries: Record<string, ServerGallery>;
+  selections: Record<string, ServerSelection[]>;
+}
+
+interface SessionPayload {
+  email: string;
+  isAdmin: boolean;
+  exp: number;
+}
+
+interface AuthedRequest extends Request {
+  auth?: SessionPayload;
+}
+
+const SAMPLE_ASSETS = [
+  '/src/assets/images/sample_wedding_ceremony_1797083683625.jpg',
+  '/src/assets/images/sample_bridal_portrait_1797083683614.jpg',
+  '/src/assets/images/sample_reception_toast_1797083683812.jpg',
+  '/src/assets/images/sample_architectural_couple_1797083683637.jpg',
+  '/src/assets/images/sample_detail_rings_1797083684704.jpg',
+  '/src/assets/images/hero_studio_culling_1797083684236.jpg',
+];
+
+function buildSamplePhotos(count = 30) {
+  const scenes = [
+    'Ceremony_Arch',
+    'Bridal_Window',
+    'Reception_Toast',
+    'Coastal_Terrace',
+    'Detail_Rings',
+    'Studio_Proof',
+  ];
+  return Array.from({ length: count }, (_, idx) => {
+    const asset = SAMPLE_ASSETS[idx % SAMPLE_ASSETS.length];
+    const num = String(idx + 1).padStart(3, '0');
+    const scene = scenes[idx % scenes.length];
+    return {
+      id: `sample_drive_id_${num}`,
+      name: `AXZ_${num}_${scene}.JPG`,
+      mimeType: 'image/jpeg',
+      thumbnailUrl: asset,
+      previewUrl: asset,
+    };
+  });
+}
+
+function seedStoreAllowlist(allowlist: Record<string, ServerAllowlistEntry>): Record<string, ServerAllowlistEntry> {
+  const now = new Date().toISOString();
+  const next = { ...allowlist };
+  if (!next[SUPER_ADMIN_EMAIL]) {
+    next[SUPER_ADMIN_EMAIL] = {
+      email: SUPER_ADMIN_EMAIL,
+      studioName: 'Axiozent Studio',
+      enabled: true,
+      isAdmin: true,
+      createdAt: now,
+    };
+  } else {
+    next[SUPER_ADMIN_EMAIL] = {
+      ...next[SUPER_ADMIN_EMAIL],
+      enabled: true,
+      isAdmin: true,
+    };
+  }
+
+  if (!next['studio@axiozent.com']) {
+    next['studio@axiozent.com'] = {
+      email: 'studio@axiozent.com',
+      studioName: 'Axiozent Creative Collective',
+      enabled: true,
+      isAdmin: false,
+      createdAt: now,
+    };
+  }
+  return next;
+}
+
+function ensureStore(): StoreData {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  if (!STORE_PATH.startsWith(DATA_DIR + path.sep)) {
+    throw new Error('Invalid store path');
+  }
+  if (!fs.existsSync(STORE_PATH)) {
+    const initial: StoreData = {
+      allowlist: seedStoreAllowlist({}),
+      galleries: {
+        'demo-editorial-wedding': {
+          id: 'gal_demo_01',
+          slug: 'demo-editorial-wedding',
+          ownerEmail: SUPER_ADMIN_EMAIL,
+          studioName: 'Axiozent Studio',
+          clientName: 'Elena & Marcus — Editorial Wedding',
+          driveFolderId: 'demo',
+          driveFolderUrl: 'https://drive.google.com/drive/folders/demo',
+          targetCount: 15,
+          createdAt: '2026-12-01T10:00:00.000Z',
+          submittedAt: null,
+          whatsappNumber: '',
+        },
+      },
+      selections: {
+        'demo-editorial-wedding': [],
+      },
+    };
+    fs.writeFileSync(STORE_PATH, JSON.stringify(initial, null, 2), 'utf8');
+    return initial;
+  }
+  try {
+    const raw = fs.readFileSync(STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<StoreData>;
+    return {
+      allowlist: seedStoreAllowlist(parsed.allowlist || {}),
+      galleries: parsed.galleries || {},
+      selections: parsed.selections || {},
+    };
+  } catch {
+    return {
+      allowlist: seedStoreAllowlist({}),
+      galleries: {},
+      selections: {},
+    };
+  }
+}
+
+function saveStore(data: StoreData) {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  if (!STORE_PATH.startsWith(DATA_DIR + path.sep)) {
+    throw new Error('Invalid store path');
+  }
+  fs.writeFileSync(STORE_PATH, JSON.stringify(data, null, 2), 'utf8');
+}
+
+function isValidFolderId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{3,128}$/.test(value);
+}
+
+function isValidSlug(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9-]{3,80}$/.test(value);
+}
+
+function isValidEmailAddress(value: unknown): value is string {
+  return typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim()) && value.length <= 160;
+}
+
+function signToken(payload: SessionPayload): string {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+
+function verifyToken(token: string): SessionPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as SessionPayload;
+    if (!parsed || typeof parsed.email !== 'string' || typeof parsed.exp !== 'number') {
+      return null;
+    }
+    if (Date.now() > parsed.exp) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  const payload = token ? verifyToken(token) : null;
+  if (!payload) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const store = ensureStore();
+  const entry = store.allowlist[payload.email];
+  if (!entry || !entry.enabled) {
+    res.status(403).json({ error: 'Studio email access is disabled.' });
+    return;
+  }
+  req.auth = {
+    ...payload,
+    isAdmin: payload.email === SUPER_ADMIN_EMAIL || entry.isAdmin,
+  };
+  next();
+}
+
+function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+  requireAuth(req, res, () => {
+    if (!req.auth?.isAdmin) {
+      res.status(403).json({ error: 'Super Admin privileges required.' });
+      return;
+    }
+    next();
+  });
+}
+
+function upgradeDriveThumb(url: string | undefined, fileId: string, size: number): string {
+  if (url && /^https:\/\/[a-zA-Z0-9.-]+\.googleusercontent\.com\//.test(url)) {
+    return url.replace(/=s\d+(-[a-zA-Z0-9]+)?$/, `=s${size}`);
+  }
+  return `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w${size}`;
+}
+
+function computeGalleryCounts(galleries: Record<string, ServerGallery>): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const g of Object.values(galleries)) {
+    const owner = g.ownerEmail.toLowerCase();
+    counts[owner] = (counts[owner] || 0) + 1;
+  }
+  return counts;
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '2mb' }));
+
+  // Baseline security headers compatible with iframe embedding
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok' });
+  });
+
+  app.get('/api/config', (_req, res) => {
+    res.json({
+      superAdminEmail: SUPER_ADMIN_EMAIL,
+      driveApiConfigured: Boolean(process.env.GOOGLE_DRIVE_API_KEY),
+    });
+  });
+
+  // Authenticate studio email against server allowlist and issue signed Bearer token
+  app.post('/api/auth/session', (req, res) => {
+    const emailRaw = (req.body as { email?: unknown })?.email;
+    if (!isValidEmailAddress(emailRaw)) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+    const email = emailRaw.trim().toLowerCase();
+    const store = ensureStore();
+    const entry = store.allowlist[email];
+    const approved = Boolean(entry && entry.enabled);
+    const isAdmin = approved && (email === SUPER_ADMIN_EMAIL || Boolean(entry?.isAdmin));
+
+    if (!approved) {
+      res.json({
+        approved: false,
+        isAdmin: false,
+        email,
+        superAdminEmail: SUPER_ADMIN_EMAIL,
+      });
+      return;
+    }
+
+    const token = signToken({
+      email,
+      isAdmin,
+      exp: Date.now() + TOKEN_TTL_MS,
+    });
+
+    res.json({
+      approved: true,
+      isAdmin,
+      email,
+      studioName: entry?.studioName || '',
+      superAdminEmail: SUPER_ADMIN_EMAIL,
+      token,
+    });
+  });
+
+  // Super Admin Allowlist Management API
+  app.get('/api/admin/allowlist', requireAdmin, (_req: AuthedRequest, res: Response) => {
+    const store = ensureStore();
+    const allowlist = Object.values(store.allowlist).sort((a, b) => {
+      if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+    res.json({
+      allowlist,
+      galleryCounts: computeGalleryCounts(store.galleries),
+    });
+  });
+
+  app.post('/api/admin/allowlist', requireAdmin, (req: AuthedRequest, res: Response) => {
+    const body = req.body as { email?: unknown; studioName?: unknown; enabled?: unknown };
+    if (!isValidEmailAddress(body?.email)) {
+      res.status(400).json({ error: 'Invalid email address.' });
+      return;
+    }
+    const email = body.email.trim().toLowerCase();
+    const studioName = typeof body.studioName === 'string' ? body.studioName.trim().slice(0, 120) : '';
+    const enabled = email === SUPER_ADMIN_EMAIL ? true : body.enabled !== false;
+
+    const store = ensureStore();
+    const existing = store.allowlist[email];
+    store.allowlist[email] = {
+      email,
+      studioName,
+      enabled,
+      isAdmin: email === SUPER_ADMIN_EMAIL,
+      createdAt: existing?.createdAt || new Date().toISOString(),
+    };
+    saveStore(store);
+
+    res.json({ ok: true, entry: store.allowlist[email] });
+  });
+
+  app.patch('/api/admin/allowlist/:email', requireAdmin, (req: AuthedRequest, res: Response) => {
+    const email = decodeURIComponent(req.params.email || '').trim().toLowerCase();
+    if (!isValidEmailAddress(email)) {
+      res.status(400).json({ error: 'Invalid email address.' });
+      return;
+    }
+    if (email === SUPER_ADMIN_EMAIL) {
+      res.status(400).json({ error: 'Super Admin account cannot be disabled.' });
+      return;
+    }
+    const store = ensureStore();
+    const existing = store.allowlist[email];
+    if (!existing) {
+      res.status(404).json({ error: 'Email not found in allowlist.' });
+      return;
+    }
+    const enabled = Boolean((req.body as { enabled?: unknown })?.enabled);
+    store.allowlist[email] = { ...existing, enabled };
+    saveStore(store);
+    res.json({ ok: true, entry: store.allowlist[email] });
+  });
+
+  app.delete('/api/admin/allowlist/:email', requireAdmin, (req: AuthedRequest, res: Response) => {
+    const email = decodeURIComponent(req.params.email || '').trim().toLowerCase();
+    if (!isValidEmailAddress(email)) {
+      res.status(400).json({ error: 'Invalid email address.' });
+      return;
+    }
+    if (email === SUPER_ADMIN_EMAIL) {
+      res.status(400).json({ error: 'Super Admin account cannot be removed.' });
+      return;
+    }
+    const store = ensureStore();
+    delete store.allowlist[email];
+    saveStore(store);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/allowlist/import', requireAdmin, (req: AuthedRequest, res: Response) => {
+    const entries = (req.body as { allowlist?: unknown })?.allowlist;
+    if (!Array.isArray(entries) || entries.length > 2000) {
+      res.status(400).json({ error: 'Invalid allowlist import payload.' });
+      return;
+    }
+    const store = ensureStore();
+    let imported = 0;
+    const now = new Date().toISOString();
+    for (const item of entries) {
+      if (item && typeof item === 'object' && isValidEmailAddress((item as { email?: unknown }).email)) {
+        const raw = item as { email: string; studioName?: unknown; enabled?: unknown };
+        const email = raw.email.trim().toLowerCase();
+        store.allowlist[email] = {
+          email,
+          studioName: typeof raw.studioName === 'string' ? raw.studioName.trim().slice(0, 120) : '',
+          enabled: email === SUPER_ADMIN_EMAIL ? true : raw.enabled !== false,
+          isAdmin: email === SUPER_ADMIN_EMAIL,
+          createdAt: store.allowlist[email]?.createdAt || now,
+        };
+        imported += 1;
+      }
+    }
+    saveStore(store);
+    res.json({ ok: true, imported });
+  });
+
+  // Google Drive API v3 Proxy + Sample Fallback
+  app.get('/api/drive-files', async (req, res) => {
+    const folderId = req.query.folderId;
+    const useSample = req.query.sample === '1';
+
+    if (!isValidFolderId(folderId)) {
+      res.status(400).json({ error: 'Invalid Google Drive folder ID format.' });
+      return;
+    }
+
+    const apiKey = process.env.GOOGLE_DRIVE_API_KEY?.trim();
+
+    if (useSample || folderId === 'demo' || !apiKey) {
+      res.json({
+        source: 'sample-fallback',
+        folderId,
+        notice: apiKey
+          ? 'Showing sample proof gallery.'
+          : 'GOOGLE_DRIVE_API_KEY is not configured on the server; serving 30 sample editorial proofs for testing.',
+        files: buildSamplePhotos(30),
+      });
+      return;
+    }
+
+    try {
+      const files: Array<{
+        id: string;
+        name: string;
+        mimeType: string;
+        thumbnailUrl: string;
+        previewUrl: string;
+      }> = [];
+      let pageToken: string | undefined;
+
+      do {
+        const params = new URLSearchParams({
+          q: `'${folderId}' in parents and mimeType contains 'image/' and trashed = false`,
+          fields: 'nextPageToken,files(id,name,mimeType,thumbnailLink)',
+          pageSize: '200',
+          orderBy: 'name',
+          key: apiKey,
+        });
+        if (pageToken) {
+          params.set('pageToken', pageToken);
+        }
+
+        const driveRes = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+          headers: { Accept: 'application/json' },
+        });
+
+        if (!driveRes.ok) {
+          const errBody = await driveRes.text();
+          res.status(driveRes.status === 404 ? 404 : 502).json({
+            error:
+              driveRes.status === 404 || driveRes.status === 403
+                ? 'Folder is not publicly accessible or Drive API rejected the request. Ensure "Anyone with the link" can view.'
+                : 'Unable to fetch files from Google Drive API.',
+            details: errBody.slice(0, 200),
+          });
+          return;
+        }
+
+        const data = (await driveRes.json()) as {
+          nextPageToken?: string;
+          files?: Array<{
+            id: string;
+            name: string;
+            mimeType: string;
+            thumbnailLink?: string;
+          }>;
+        };
+
+        for (const item of data.files || []) {
+          if (!item.id || !item.name) continue;
+          files.push({
+            id: item.id,
+            name: item.name,
+            mimeType: item.mimeType || 'image/jpeg',
+            thumbnailUrl: upgradeDriveThumb(item.thumbnailLink, item.id, 600),
+            previewUrl: upgradeDriveThumb(item.thumbnailLink, item.id, 1600),
+          });
+        }
+
+        pageToken = data.nextPageToken;
+      } while (pageToken && files.length < 500);
+
+      res.json({
+        source: 'google-drive',
+        folderId,
+        files,
+      });
+    } catch {
+      res.status(502).json({
+        error: 'Network error communicating with Google Drive API.',
+      });
+    }
+  });
+
+  // List authenticated studio galleries (or all for Super Admin)
+  app.get('/api/galleries', requireAuth, (req: AuthedRequest, res: Response) => {
+    const store = ensureStore();
+    const list = Object.values(store.galleries)
+      .filter((g) => req.auth?.isAdmin || g.ownerEmail.toLowerCase() === req.auth?.email)
+      .map((g) => ({
+        ...g,
+        selectionCount: (store.selections[g.slug] || []).length,
+      }))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    res.json({ galleries: list });
+  });
+
+  // Public client gallery lookup by slug
+  app.get('/api/galleries/:slug', (req, res) => {
+    const { slug } = req.params;
+    if (!isValidSlug(slug)) {
+      res.status(400).json({ error: 'Invalid gallery slug.' });
+      return;
+    }
+    const store = ensureStore();
+    const gallery = store.galleries[slug];
+    if (!gallery) {
+      res.status(404).json({ error: 'Gallery not found.' });
+      return;
+    }
+    res.json({
+      gallery,
+      selections: store.selections[slug] || [],
+    });
+  });
+
+  // Create or update a gallery (authenticated studio owner or Super Admin)
+  app.post('/api/galleries', requireAuth, (req: AuthedRequest, res: Response) => {
+    const body = req.body as Partial<ServerGallery>;
+    if (
+      !body ||
+      !isValidSlug(body.slug) ||
+      typeof body.studioName !== 'string' ||
+      typeof body.clientName !== 'string' ||
+      !isValidFolderId(body.driveFolderId)
+    ) {
+      res.status(400).json({ error: 'Invalid gallery payload.' });
+      return;
+    }
+
+    const store = ensureStore();
+    const existing = store.galleries[body.slug];
+    if (existing && !req.auth?.isAdmin && existing.ownerEmail.toLowerCase() !== req.auth?.email) {
+      res.status(403).json({ error: 'You do not have permission to update this gallery.' });
+      return;
+    }
+
+    const ownerEmail = existing
+      ? existing.ownerEmail
+      : (req.auth?.email || '').toLowerCase();
+
+    const gallery: ServerGallery = {
+      id: existing?.id || (typeof body.id === 'string' ? body.id.slice(0, 64) : `gal_${Date.now()}`),
+      slug: body.slug,
+      ownerEmail,
+      studioName: body.studioName.trim().slice(0, 120),
+      clientName: body.clientName.trim().slice(0, 160),
+      driveFolderId: body.driveFolderId,
+      driveFolderUrl:
+        typeof body.driveFolderUrl === 'string'
+          ? body.driveFolderUrl.slice(0, 500)
+          : `https://drive.google.com/drive/folders/${body.driveFolderId}`,
+      targetCount:
+        typeof body.targetCount === 'number' && Number.isFinite(body.targetCount) && body.targetCount > 0
+          ? Math.min(Math.round(body.targetCount), 10000)
+          : null,
+      createdAt: existing?.createdAt || (typeof body.createdAt === 'string' ? body.createdAt : new Date().toISOString()),
+      submittedAt: existing?.submittedAt || (typeof body.submittedAt === 'string' ? body.submittedAt : null),
+      whatsappNumber:
+        typeof body.whatsappNumber === 'string'
+          ? body.whatsappNumber.replace(/[^0-9+]/g, '').slice(0, 20)
+          : '',
+    };
+
+    store.galleries[gallery.slug] = gallery;
+    if (!store.selections[gallery.slug]) {
+      store.selections[gallery.slug] = [];
+    }
+    saveStore(store);
+
+    res.json({ ok: true, gallery });
+  });
+
+  app.delete('/api/galleries/:slug', requireAuth, (req: AuthedRequest, res: Response) => {
+    const { slug } = req.params;
+    if (!isValidSlug(slug)) {
+      res.status(400).json({ error: 'Invalid gallery slug.' });
+      return;
+    }
+    const store = ensureStore();
+    const existing = store.galleries[slug];
+    if (existing && !req.auth?.isAdmin && existing.ownerEmail.toLowerCase() !== req.auth?.email) {
+      res.status(403).json({ error: 'You do not have permission to delete this gallery.' });
+      return;
+    }
+    delete store.galleries[slug];
+    delete store.selections[slug];
+    saveStore(store);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/selections', (req, res) => {
+    const slug = req.query.slug;
+    if (!isValidSlug(slug)) {
+      res.status(400).json({ error: 'Invalid gallery slug.' });
+      return;
+    }
+    const store = ensureStore();
+    res.json({
+      slug,
+      selections: store.selections[slug] || [],
+      submittedAt: store.galleries[slug]?.submittedAt || null,
+    });
+  });
+
+  app.post('/api/selections', (req, res) => {
+    const body = req.body as {
+      slug?: unknown;
+      selections?: unknown;
+      submitted?: unknown;
+    };
+
+    if (!body || !isValidSlug(body.slug) || !Array.isArray(body.selections)) {
+      res.status(400).json({ error: 'Invalid selections payload.' });
+      return;
+    }
+
+    if (body.selections.length > 5000) {
+      res.status(400).json({ error: 'Too many selections.' });
+      return;
+    }
+
+    const sanitized: ServerSelection[] = [];
+    for (const item of body.selections) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as ServerSelection).filename === 'string' &&
+        typeof (item as ServerSelection).drive_file_id === 'string'
+      ) {
+        const s = item as ServerSelection;
+        sanitized.push({
+          filename: s.filename.slice(0, 255),
+          drive_file_id: s.drive_file_id.slice(0, 128),
+          selected_at:
+            typeof s.selected_at === 'string' && s.selected_at.length <= 64
+              ? s.selected_at
+              : new Date().toISOString(),
+        });
+      }
+    }
+
+    const store = ensureStore();
+    store.selections[body.slug] = sanitized;
+    if (body.submitted === true && store.galleries[body.slug]) {
+      store.galleries[body.slug].submittedAt = new Date().toISOString();
+    }
+    saveStore(store);
+
+    res.json({
+      ok: true,
+      count: sanitized.length,
+      submittedAt: store.galleries[body.slug]?.submittedAt || null,
+    });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(ROOT_DIR, 'dist');
+    app.use(express.static(distDir, { maxAge: '1h' }));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Axiozent Pick server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
