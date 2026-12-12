@@ -45,10 +45,23 @@ interface ServerSelection {
   selected_at: string;
 }
 
+interface SubmissionNotification {
+  id: string;
+  gallerySlug: string;
+  ownerEmail: string;
+  studioName: string;
+  clientName: string;
+  selectedCount: number;
+  submittedAt: string;
+  read: boolean;
+  selections?: ServerSelection[];
+}
+
 interface StoreData {
   allowlist: Record<string, ServerAllowlistEntry>;
   galleries: Record<string, ServerGallery>;
   selections: Record<string, ServerSelection[]>;
+  notifications: SubmissionNotification[];
 }
 
 interface SessionPayload {
@@ -152,6 +165,7 @@ function ensureStore(): StoreData {
       selections: {
         'demo-editorial-wedding': [],
       },
+      notifications: [],
     };
     fs.writeFileSync(STORE_PATH, JSON.stringify(initial, null, 2), 'utf8');
     return initial;
@@ -163,12 +177,14 @@ function ensureStore(): StoreData {
       allowlist: seedStoreAllowlist(parsed.allowlist || {}),
       galleries: parsed.galleries || {},
       selections: parsed.selections || {},
+      notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
     };
   } catch {
     return {
       allowlist: seedStoreAllowlist({}),
       galleries: {},
       selections: {},
+      notifications: [],
     };
   }
 }
@@ -180,7 +196,9 @@ function saveStore(data: StoreData) {
   if (!STORE_PATH.startsWith(DATA_DIR + path.sep)) {
     throw new Error('Invalid store path');
   }
-  fs.writeFileSync(STORE_PATH, JSON.stringify(data, null, 2), 'utf8');
+  const tmpPath = `${STORE_PATH}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, STORE_PATH);
 }
 
 function isValidFolderId(value: unknown): value is string {
@@ -502,7 +520,7 @@ async function startServer() {
             previewUrl: string;
           }> = [];
           let match: RegExpExecArray | null;
-          while ((match = entryRegex.exec(html)) !== null && publicFiles.length < 500) {
+          while ((match = entryRegex.exec(html)) !== null && publicFiles.length < 2000) {
             const id = match[1];
             const name = match[2]
               .trim()
@@ -604,7 +622,7 @@ async function startServer() {
         }
 
         pageToken = data.nextPageToken;
-      } while (pageToken && files.length < 500);
+      } while (pageToken && files.length < 2000);
 
       res.json({
         source: 'google-drive',
@@ -616,6 +634,49 @@ async function startServer() {
         error: 'Network error communicating with Google Drive API.',
       });
     }
+  });
+
+  // Authenticated Google Drive image download proxy for Studio ZIP bundling
+  app.get('/api/drive-image', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const fileId = req.query.fileId;
+    if (typeof fileId !== 'string' || !/^[a-zA-Z0-9_-]{10,128}$/.test(fileId)) {
+      res.status(400).json({ error: 'Invalid Google Drive file ID.' });
+      return;
+    }
+
+    const apiKey = process.env.GOOGLE_DRIVE_API_KEY?.trim();
+    const candidates: string[] = [];
+    if (apiKey) {
+      candidates.push(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&key=${encodeURIComponent(apiKey)}`
+      );
+    }
+    candidates.push(
+      `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`,
+      `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w2400`
+    );
+
+    for (const targetUrl of candidates) {
+      try {
+        const upstream = await fetch(targetUrl, {
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+          redirect: 'follow',
+        });
+        if (!upstream.ok) continue;
+        const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+        if (!ct.startsWith('image/')) continue;
+        const buf = Buffer.from(await upstream.arrayBuffer());
+        if (buf.byteLength === 0 || buf.byteLength > 35 * 1024 * 1024) continue;
+        res.setHeader('Content-Type', ct.split(';')[0]);
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        res.send(buf);
+        return;
+      } catch {
+        // try next source
+      }
+    }
+
+    res.status(404).json({ error: 'Unable to fetch image bytes from Google Drive.' });
   });
 
   // List authenticated studio galleries (or all for Super Admin)
@@ -699,9 +760,13 @@ async function startServer() {
       return;
     }
 
+    const requestedOwner =
+      req.auth?.isAdmin && isValidEmailAddress(body.ownerEmail)
+        ? body.ownerEmail.trim().toLowerCase()
+        : '';
     const ownerEmail = existing
       ? existing.ownerEmail
-      : (req.auth?.email || '').toLowerCase();
+      : requestedOwner || (req.auth?.email || '').toLowerCase();
 
     let nextPasscodeHash = existing?.passcodeHash || '';
     if (body.clearPasscode === true || body.passcodeHash === '') {
@@ -780,6 +845,8 @@ async function startServer() {
       slug?: unknown;
       selections?: unknown;
       submitted?: unknown;
+      studioName?: unknown;
+      clientName?: unknown;
     };
 
     if (!body || !isValidSlug(body.slug) || !Array.isArray(body.selections)) {
@@ -814,16 +881,84 @@ async function startServer() {
 
     const store = ensureStore();
     store.selections[body.slug] = sanitized;
-    if (body.submitted === true && store.galleries[body.slug]) {
-      store.galleries[body.slug].submittedAt = new Date().toISOString();
+    const now = new Date().toISOString();
+
+    if (body.submitted === true) {
+      const gal = store.galleries[body.slug];
+      if (gal) {
+        gal.submittedAt = now;
+      }
+      const notification: SubmissionNotification = {
+        id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        gallerySlug: body.slug,
+        ownerEmail: gal?.ownerEmail || '',
+        studioName:
+          gal?.studioName ||
+          (typeof body.studioName === 'string' ? body.studioName.trim().slice(0, 120) : 'Studio'),
+        clientName:
+          gal?.clientName ||
+          (typeof body.clientName === 'string' ? body.clientName.trim().slice(0, 160) : body.slug),
+        selectedCount: sanitized.length,
+        submittedAt: now,
+        read: false,
+        selections: sanitized,
+      };
+      store.notifications = [
+        notification,
+        ...(store.notifications || []).filter((n) => n.id !== notification.id),
+      ].slice(0, 200);
     }
+
     saveStore(store);
 
     res.json({
       ok: true,
       count: sanitized.length,
-      submittedAt: store.galleries[body.slug]?.submittedAt || null,
+      submittedAt: store.galleries[body.slug]?.submittedAt || (body.submitted === true ? now : null),
     });
+  });
+
+  app.get('/api/notifications', requireAuth, (req: AuthedRequest, res: Response) => {
+    const store = ensureStore();
+    const rawSlugs = typeof req.query.slugs === 'string' ? req.query.slugs.split(',') : [];
+    const ownedSlugs = new Set(rawSlugs.map((s) => s.trim()).filter((s) => isValidSlug(s)));
+    const visible = (store.notifications || []).filter((n) => {
+      if (req.auth?.isAdmin) return true;
+      const galOwner = store.galleries[n.gallerySlug]?.ownerEmail?.toLowerCase();
+      if (galOwner && galOwner !== req.auth?.email) return false;
+      if (n.ownerEmail) return n.ownerEmail.toLowerCase() === req.auth?.email;
+      return ownedSlugs.has(n.gallerySlug);
+    });
+    const unreadCount = visible.filter((n) => !n.read).length;
+    res.json({ notifications: visible, unreadCount });
+  });
+
+  app.post('/api/notifications/read', requireAuth, (req: AuthedRequest, res: Response) => {
+    const body = (req.body as { id?: unknown; all?: unknown; slugs?: unknown }) || {};
+    const store = ensureStore();
+    const rawSlugs = Array.isArray(body.slugs) ? body.slugs : [];
+    const ownedSlugs = new Set(
+      rawSlugs.filter((s): s is string => typeof s === 'string' && isValidSlug(s))
+    );
+
+    const canAccess = (n: SubmissionNotification) => {
+      if (req.auth?.isAdmin) return true;
+      const galOwner = store.galleries[n.gallerySlug]?.ownerEmail?.toLowerCase();
+      if (galOwner && galOwner !== req.auth?.email) return false;
+      if (n.ownerEmail) return n.ownerEmail.toLowerCase() === req.auth?.email;
+      return ownedSlugs.has(n.gallerySlug);
+    };
+
+    for (const n of store.notifications || []) {
+      if (!canAccess(n)) continue;
+      if (body.all === true || (typeof body.id === 'string' && n.id === body.id)) {
+        n.read = true;
+      }
+    }
+    saveStore(store);
+
+    const unreadCount = (store.notifications || []).filter((n) => canAccess(n) && !n.read).length;
+    res.json({ ok: true, unreadCount });
   });
 
   if (process.env.NODE_ENV !== 'production') {

@@ -16,19 +16,19 @@ export function PrivacyPolicyPage() {
       <div className="mt-8 space-y-6 rounded-[20px] border border-[#DCE6F0] bg-white p-6 text-sm leading-relaxed text-[#64748B] dark:border-[#263B55] dark:bg-[#101E35] dark:text-[#A9BCD1] sm:p-8">
         <section>
           <h2 className="font-display text-lg font-semibold text-[#101E35] dark:text-white">
-            1. Local-First WebAssembly Storage
+            1. Studio &amp; Selection Data
           </h2>
           <p className="mt-2">
-            Axiozent Pick stores studio profiles, approved photographer email lists, gallery metadata, and photo selection records inside a client-side SQLite WebAssembly database persisted to your browser&apos;s IndexedDB. When you share a client selection link, minimal gallery metadata and selected file IDs may be synced via our API so your client&apos;s browser can load the gallery and return their final selections.
+            Axiozent Pick keeps your studio profile, gallery details, and client photo selections saved on your device for offline access and shares only the gallery details and selection list needed to deliver your client&apos;s picks back to your Studio Dashboard.
           </p>
         </section>
 
         <section>
           <h2 className="font-display text-lg font-semibold text-[#101E35] dark:text-white">
-            2. Google Drive API v3 Usage
+            2. Google Drive Folder Access
           </h2>
           <p className="mt-2">
-            Axiozent Pick accesses only the publicly link-shared Google Drive folder ID provided by the photographer to list image filenames and display thumbnails. We do not modify, delete, or permanently copy your original photographs onto our servers.
+            Axiozent Pick reads only the link-shared Google Drive folder provided by the photographer to display preview images and package selected photos when you request a ZIP download. We never modify or delete files inside your Google Drive.
           </p>
         </section>
 
@@ -68,10 +68,10 @@ export function TermsPage() {
 
         <section>
           <h2 className="font-display text-lg font-semibold text-[#101E35] dark:text-white">
-            2. Local Database Backups
+            2. Studio Backups
           </h2>
           <p className="mt-2">
-            Because Axiozent Pick relies heavily on browser-side IndexedDB and SQLite WebAssembly, studios are encouraged to download regular <span className="font-mono text-xs">.sqlite</span> or <span className="font-mono text-xs">.json</span> backups from the Studio Dashboard.
+            Studios can export portable backup files from the Backup &amp; Export tab inside the Studio Dashboard anytime to keep offline copies of all gallery records and client selection lists.
           </p>
         </section>
 
@@ -80,7 +80,7 @@ export function TermsPage() {
             3. Acceptable Use
           </h2>
           <p className="mt-2">
-            You agree not to circumvent AdSense placements, automate scraping against the Drive proxy endpoint, or use the service for unlawful content distribution.
+            You agree not to circumvent sponsor placements, abuse automated requests, or use the service for unlawful content distribution.
           </p>
         </section>
       </div>

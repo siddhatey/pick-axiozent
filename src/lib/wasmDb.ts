@@ -606,12 +606,29 @@ export async function replaceSelections(
   rows: Array<{ filename: string; drive_file_id: string; selected_at: string }>
 ): Promise<void> {
   const db = await getWasmDb();
-  db.run(`DELETE FROM selections WHERE gallery_slug = ?`, [slug]);
-  for (const row of rows) {
-    db.run(
-      `INSERT OR IGNORE INTO selections (gallery_slug, filename, drive_file_id, selected_at) VALUES (?, ?, ?, ?)`,
-      [slug, row.filename, row.drive_file_id, row.selected_at]
-    );
+  const fallbackNow = new Date().toISOString();
+  db.run('BEGIN TRANSACTION');
+  try {
+    db.run(`DELETE FROM selections WHERE gallery_slug = ?`, [slug]);
+    for (const row of rows) {
+      if (!row) continue;
+      const driveFileId = String(row.drive_file_id ?? '').trim();
+      if (!driveFileId) continue;
+      const filename = String(row.filename ?? '').trim() || `${driveFileId}.jpg`;
+      const selectedAt = String(row.selected_at ?? '').trim() || fallbackNow;
+      db.run(
+        `INSERT OR IGNORE INTO selections (gallery_slug, filename, drive_file_id, selected_at) VALUES (?, ?, ?, ?)`,
+        [slug, filename, driveFileId, selectedAt]
+      );
+    }
+    db.run('COMMIT');
+  } catch (err) {
+    try {
+      db.run('ROLLBACK');
+    } catch {
+      // ignore rollback errors
+    }
+    throw err;
   }
   await persistDb(db);
 }

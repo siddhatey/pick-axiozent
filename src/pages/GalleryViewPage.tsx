@@ -14,7 +14,6 @@ import {
   Grid3x3,
   Image as ImageIcon,
   Lock,
-  MessageCircle,
   Search,
   Send,
   X,
@@ -36,6 +35,7 @@ import {
   decodeGalleryShareParam,
   encodeGalleryShareParam,
   fetchDriveFilesClient,
+  resolvePhotoUrls,
   safeFetchJson,
 } from '../lib/driveClient';
 import { hashGalleryPasscode } from '../lib/passcode';
@@ -293,21 +293,28 @@ export function GalleryViewPage() {
 
   const handleSubmitSelection = async () => {
     if (!gallery || selectedCount === 0) return;
+    if (syncTimerRef.current) {
+      clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
     setSubmitting(true);
     try {
       const now = new Date().toISOString();
       const rows = Object.entries(selectedMap).map(([driveId, info]) => ({
-        filename: info.filename,
+        filename: String(info.filename || '').trim() || `${driveId}.jpg`,
         drive_file_id: driveId,
-        selected_at: info.selectedAt,
+        selected_at: String(info.selectedAt || '').trim() || now,
       }));
 
+      await replaceSelections(gallery.slug, rows);
       await markGallerySubmitted(gallery.slug, now);
       await safeFetchJson('/api/selections', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           slug: gallery.slug,
+          studioName: gallery.studioName,
+          clientName: gallery.clientName,
           selections: rows,
           submitted: true,
         }),
@@ -491,17 +498,14 @@ export function GalleryViewPage() {
   }
 
   if (submittedScreen) {
-    const selectedFilenames = Object.values(selectedMap)
-      .map((item) => item.filename)
-      .sort();
-    const previewList = selectedFilenames.slice(0, 12).join(', ');
-    const waText = `Hi ${gallery.studioName}, I have submitted my photo selection for "${gallery.clientName}" (${selectedCount} photos selected).\n\nGallery: ${window.location.href}\nFirst picks: ${previewList}${
-      selectedFilenames.length > 12 ? ` (+${selectedFilenames.length - 12} more)` : ''
-    }`;
-    const cleanPhone = (gallery.whatsappNumber || '').replace(/[^0-9]/g, '');
-    const waHref = cleanPhone
-      ? `https://wa.me/${cleanPhone}?text=${encodeURIComponent(waText)}`
-      : `https://wa.me/?text=${encodeURIComponent(waText)}`;
+    const selectedEntries = Object.entries(selectedMap)
+      .map(([driveFileId, info]) => ({
+        driveFileId,
+        filename: info.filename,
+        ...resolvePhotoUrls(driveFileId),
+      }))
+      .sort((a, b) => a.filename.localeCompare(b.filename));
+    const previewItems = selectedEntries.slice(0, 12);
 
     return (
       <main className="mx-auto max-w-2xl px-4 py-10 pb-24 sm:px-6 md:pb-32">
@@ -510,30 +514,64 @@ export function GalleryViewPage() {
             <CheckCircle2 className="h-7 w-7" />
           </div>
           <h1 className="mt-4 font-display text-2xl font-bold text-[#101E35] dark:text-white sm:text-3xl">
-            Selection Submitted
+            Sent to Studio Dashboard
           </h1>
           <p className="mt-2 text-sm text-[#64748B] dark:text-[#A9BCD1]">
             <span className="font-semibold text-[#101E35] dark:text-white">
               {selectedCount} photo{selectedCount === 1 ? '' : 's'}
             </span>{' '}
-            recorded for <span className="font-semibold">{gallery.clientName}</span> ·{' '}
-            {gallery.studioName}.
+            recorded for <span className="font-semibold">{gallery.clientName}</span> and delivered straight to{' '}
+            <span className="font-semibold text-[#101E35] dark:text-white">
+              {gallery.studioName}
+            </span>
+            .
           </p>
+
+          {previewItems.length > 0 && (
+            <div className="mt-6 text-left">
+              <p className="text-xs font-medium text-[#64748B] dark:text-[#A9BCD1]">
+                Submitted Selection Preview ({selectedEntries.length})
+              </p>
+              <div className="mt-2.5 grid grid-cols-3 gap-2 sm:grid-cols-4">
+                {previewItems.map((item) => (
+                  <div
+                    key={item.driveFileId}
+                    className="overflow-hidden rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] dark:border-[#263B55] dark:bg-[#0B1425]"
+                  >
+                    <img
+                      src={item.thumbnailUrl}
+                      alt={item.filename}
+                      loading="lazy"
+                      className="aspect-[4/3] w-full object-cover"
+                      referrerPolicy="no-referrer"
+                    />
+                    <p className="truncate px-1.5 py-1 font-mono text-[10px] text-[#101E35] dark:text-white">
+                      {item.filename}
+                    </p>
+                  </div>
+                ))}
+              </div>
+              {selectedEntries.length > previewItems.length && (
+                <p className="mt-2 text-center font-mono text-[11px] text-[#64748B] dark:text-[#A9BCD1]">
+                  +{selectedEntries.length - previewItems.length} additional photos delivered
+                </p>
+              )}
+            </div>
+          )}
 
           <div className="my-7">
             <SubmissionRectAd />
           </div>
 
           <div className="flex flex-col gap-3 sm:flex-row sm:justify-center">
-            <a
-              href={waHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[12px] bg-[#16A36A] px-5 py-2.5 text-sm font-semibold text-white transition-opacity hover:opacity-90"
+            <button
+              type="button"
+              onClick={() => setSubmittedScreen(false)}
+              className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[12px] bg-[#101E35] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425]"
             >
-              <MessageCircle className="h-4 w-4" />
-              <span>Notify Studio on WhatsApp</span>
-            </a>
+              <ArrowLeft className="h-4 w-4" />
+              <span>Return to Gallery</span>
+            </button>
 
             <button
               type="button"
@@ -541,17 +579,9 @@ export function GalleryViewPage() {
               className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-[12px] border border-[#DCE6F0] bg-[#F5F8FC] px-5 py-2.5 text-sm font-semibold text-[#101E35] transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
             >
               <Download className="h-4 w-4" />
-              <span>Download Copy (CSV)</span>
+              <span>Download Personal Copy (CSV)</span>
             </button>
           </div>
-
-          <button
-            type="button"
-            onClick={() => setSubmittedScreen(false)}
-            className="mt-6 text-xs font-medium text-[#64748B] underline underline-offset-4 hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white"
-          >
-            Return to gallery to review picks
-          </button>
         </div>
       </main>
     );

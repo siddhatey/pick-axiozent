@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { Menu, X } from 'lucide-react';
+import { PWAInstallButton } from './PWAInstallButton';
 
 export function SiteHeader() {
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -58,8 +59,11 @@ export function SiteHeader() {
           </Link>
         </nav>
 
-        {/* Zone 3: Single primary action */}
+        {/* Zone 3: Single primary action + optional PWA install */}
         <div className="flex shrink-0 items-center gap-2">
+          <div className="hidden md:block">
+            <PWAInstallButton compact label="Install App" />
+          </div>
           <Link
             to="/dashboard"
             className="hidden min-h-[40px] items-center justify-center rounded-[12px] bg-[#101E35] px-4 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#24517D] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#00C8F0] dark:bg-[#00C8F0] dark:text-[#0B1425] dark:hover:bg-[#33D6F5] md:inline-flex"
@@ -116,6 +120,9 @@ export function SiteHeader() {
             >
               Studio Dashboard
             </Link>
+            <div className="mt-2 flex justify-center">
+              <PWAInstallButton compact label="Save App to Device" />
+            </div>
           </nav>
         </div>
       )}

@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { SiteHeader } from './components/SiteHeader';
 import { SiteFooter } from './components/SiteFooter';
 import { StickyBottomAd } from './components/AdSlot';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LandingPage } from './pages/LandingPage';
 import { DashboardPage } from './pages/DashboardPage';
@@ -50,6 +51,7 @@ export default function App() {
           </ErrorBoundary>
         </div>
         <SiteFooter darkMode={darkMode} onToggleDark={() => setDarkMode((d) => !d)} />
+        <OfflineIndicator />
         <StickyBottomAd />
       </div>
     </BrowserRouter>

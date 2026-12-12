@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  Archive,
+  Bell,
+  BellRing,
   Check,
   Copy,
   Database,
@@ -8,6 +11,7 @@ import {
   ExternalLink,
   FileText,
   FolderOpen,
+  Images,
   Lock,
   LogOut,
   Mail,
@@ -24,6 +28,7 @@ import {
 import {
   type ApprovedEmailRecord,
   type GalleryRecord,
+  type SelectionRecord,
   checkEmailAccess,
   deleteGalleryBySlug,
   exportJsonBackup,
@@ -37,6 +42,7 @@ import {
   importSqliteBinary,
   listApprovedEmails,
   listGalleries,
+  markGallerySubmitted,
   replaceApprovedEmails,
   replaceSelections,
   saveGallery,
@@ -44,10 +50,12 @@ import {
 } from '../lib/wasmDb';
 import { extractDriveFolderId, isValidEmail, slugify } from '../lib/driveUtils';
 import { downloadSelectionsCsv } from '../lib/csvExport';
+import { downloadSelectedPhotosZip } from '../lib/zipExport';
 import {
   type DrivePhoto,
   encodeGalleryShareParam,
   fetchDriveFilesClient,
+  resolvePhotoUrls,
   safeFetchJson,
 } from '../lib/driveClient';
 import {
@@ -57,7 +65,15 @@ import {
   setInMemorySession,
 } from '../lib/authMemory';
 import { hashGalleryPasscode } from '../lib/passcode';
+import {
+  getBrowserNotificationPermission,
+  requestBrowserNotificationPermission,
+  showSubmissionSystemNotification,
+  type SubmissionNotificationRecord,
+  updatePwaBadge,
+} from '../lib/notifications';
 import { AdminPanel } from '../components/AdminPanel';
+import { PWAInstallButton } from '../components/PWAInstallButton';
 
 type DashboardTab = 'galleries' | 'backup' | 'admin';
 type GalleryFilter = 'all' | 'submitted' | 'active';
@@ -79,7 +95,6 @@ export function DashboardPage() {
 
   // Studio & Galleries State
   const [studioName, setStudioName] = useState('');
-  const [whatsappNumber, setWhatsappNumber] = useState('');
   const [clientName, setClientName] = useState('');
   const [driveUrl, setDriveUrl] = useState('');
   const [targetCount, setTargetCount] = useState('');
@@ -107,12 +122,32 @@ export function DashboardPage() {
   const [editClearPasscode, setEditClearPasscode] = useState(false);
   const [editSaving, setEditSaving] = useState(false);
 
+  // Submission notifications & Visual Review Modal state
+  const [notifications, setNotifications] = useState<SubmissionNotificationRecord[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [showNotificationsPanel, setShowNotificationsPanel] = useState(false);
+  const [notifPermission, setNotifPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    getBrowserNotificationPermission()
+  );
+  const [reviewModal, setReviewModal] = useState<{
+    gallery: GalleryRecord;
+    selections: SelectionRecord[];
+    loading: boolean;
+  } | null>(null);
+  const knownNotifIdsRef = useRef<Set<string> | null>(null);
+
   // Admin state
   const [approvedEmails, setApprovedEmails] = useState<ApprovedEmailRecord[]>([]);
   const [galleryCounts, setGalleryCounts] = useState<Record<string, number>>({});
 
-  // Backup state
+  // Backup & export feedback state
   const [backupNotice, setBackupNotice] = useState('');
+  const [csvNotice, setCsvNotice] = useState('');
+  const [zipProgress, setZipProgress] = useState<{
+    slug: string;
+    completed: number;
+    total: number;
+  } | null>(null);
   const sqliteInputRef = useRef<HTMLInputElement | null>(null);
   const jsonInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -132,10 +167,66 @@ export function DashboardPage() {
     });
   }, [galleries, galleryFilter, gallerySearch]);
 
+  const loadNotifications = useCallback(
+    async (slugList: string[], notifyNew: boolean) => {
+      const slugsParam = slugList.slice(0, 100).join(',');
+      const res = await safeFetchJson<{
+        notifications?: SubmissionNotificationRecord[];
+        unreadCount?: number;
+      }>(`/api/notifications?slugs=${encodeURIComponent(slugsParam)}`, {
+        headers: { ...getAuthHeaders() },
+      });
+      if (!res.isJsonApi || !res.ok || !res.data) return;
+
+      const list = Array.isArray(res.data.notifications) ? res.data.notifications : [];
+      const unread = typeof res.data.unreadCount === 'number' ? res.data.unreadCount : 0;
+      setNotifications(list);
+      setUnreadCount(unread);
+      updatePwaBadge(unread);
+
+      if (knownNotifIdsRef.current === null) {
+        knownNotifIdsRef.current = new Set(list.map((n) => n.id));
+      } else {
+        let sawNew = false;
+        for (const item of list) {
+          if (!knownNotifIdsRef.current.has(item.id)) {
+            knownNotifIdsRef.current.add(item.id);
+            sawNew = true;
+            if (notifyNew && !item.read) {
+              void showSubmissionSystemNotification(item);
+            }
+            await markGallerySubmitted(item.gallerySlug, item.submittedAt);
+            if (Array.isArray(item.selections) && item.selections.length > 0) {
+              await replaceSelections(item.gallerySlug, item.selections);
+            } else {
+              const selRes = await safeFetchJson<{
+                selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+              }>(`/api/selections?slug=${encodeURIComponent(item.gallerySlug)}`);
+              if (
+                selRes.isJsonApi &&
+                selRes.ok &&
+                Array.isArray(selRes.data?.selections) &&
+                selRes.data.selections.length > 0
+              ) {
+                await replaceSelections(item.gallerySlug, selRes.data.selections);
+              }
+            }
+          }
+        }
+        if (sawNew) {
+          const refreshed = await listGalleries(
+            accessState?.isAdmin ? undefined : accessState?.checkedEmail
+          );
+          setGalleries(refreshed);
+        }
+      }
+    },
+    [accessState]
+  );
+
   const loadWorkspaceData = useCallback(async (email: string, isAdmin: boolean) => {
     const profile = await getStudioProfile(email);
     setStudioName(profile.studioName || '');
-    setWhatsappNumber(profile.whatsappNumber || '');
 
     const serverGalRes = await safeFetchJson<{ galleries?: GalleryRecord[] }>('/api/galleries', {
       headers: { ...getAuthHeaders() },
@@ -170,6 +261,32 @@ export function DashboardPage() {
       }
     }
     setGalleries(list);
+
+    const slugList = list.map((g) => g.slug);
+    const notifRes = await safeFetchJson<{
+      notifications?: SubmissionNotificationRecord[];
+      unreadCount?: number;
+    }>(`/api/notifications?slugs=${encodeURIComponent(slugList.slice(0, 100).join(','))}`, {
+      headers: { ...getAuthHeaders() },
+    });
+    if (notifRes.isJsonApi && notifRes.ok && notifRes.data) {
+      const nList = Array.isArray(notifRes.data.notifications) ? notifRes.data.notifications : [];
+      const unread = typeof notifRes.data.unreadCount === 'number' ? notifRes.data.unreadCount : 0;
+      for (const n of nList) {
+        if (Array.isArray(n.selections) && n.selections.length > 0) {
+          const existingLocal = await getSelections(n.gallerySlug);
+          if (existingLocal.length === 0) {
+            await replaceSelections(n.gallerySlug, n.selections);
+          }
+        }
+      }
+      const syncedList = await listGalleries(isAdmin ? undefined : email);
+      setGalleries(syncedList);
+      setNotifications(nList);
+      setUnreadCount(unread);
+      updatePwaBadge(unread);
+      knownNotifIdsRef.current = new Set(nList.map((n) => n.id));
+    }
 
     if (isAdmin) {
       let serverCounts: Record<string, number> = {};
@@ -290,6 +407,98 @@ export function DashboardPage() {
     }
   }, [signedInEmail, verifyEmail]);
 
+  // Poll for incoming client submission notifications while Studio Dashboard is active
+  useEffect(() => {
+    if (!accessState?.approved || !backendApiActive) return;
+    const slugList = galleries.map((g) => g.slug);
+
+    const checkNow = () => {
+      void loadNotifications(slugList, true);
+    };
+    const interval = window.setInterval(checkNow, 20000);
+    const onFocus = () => checkNow();
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [accessState?.approved, backendApiActive, galleries, loadNotifications]);
+
+  const handleEnableNotifications = async () => {
+    const res = await requestBrowserNotificationPermission();
+    setNotifPermission(res);
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    const slugs = galleries.map((g) => g.slug);
+    await safeFetchJson('/api/notifications/read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+      body: JSON.stringify({ all: true, slugs }),
+    });
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    setUnreadCount(0);
+    updatePwaBadge(0);
+  };
+
+  const handleOpenReviewModal = async (gal: GalleryRecord, notifId?: string) => {
+    const initialSelections = await getSelections(gal.slug);
+    setReviewModal({ gallery: gal, selections: initialSelections, loading: true });
+
+    const matchedNotif = notifications.find(
+      (n) =>
+        (notifId && n.id === notifId) ||
+        (n.gallerySlug === gal.slug && Array.isArray(n.selections) && n.selections.length > 0)
+    );
+    const selRes = await safeFetchJson<{
+      selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+    }>(`/api/selections?slug=${encodeURIComponent(gal.slug)}`);
+    const serverSelections =
+      selRes.isJsonApi && selRes.ok && Array.isArray(selRes.data?.selections)
+        ? selRes.data.selections
+        : [];
+
+    if (serverSelections.length > 0) {
+      await replaceSelections(gal.slug, serverSelections);
+      const updated = await getSelections(gal.slug);
+      setReviewModal({ gallery: gal, selections: updated, loading: false });
+      if (accessState) {
+        const list = await listGalleries(accessState.isAdmin ? undefined : accessState.checkedEmail);
+        setGalleries(list);
+      }
+    } else if (
+      initialSelections.length === 0 &&
+      matchedNotif?.selections &&
+      matchedNotif.selections.length > 0
+    ) {
+      await replaceSelections(gal.slug, matchedNotif.selections);
+      const updated = await getSelections(gal.slug);
+      setReviewModal({ gallery: gal, selections: updated, loading: false });
+      if (accessState) {
+        const list = await listGalleries(accessState.isAdmin ? undefined : accessState.checkedEmail);
+        setGalleries(list);
+      }
+    } else {
+      setReviewModal({ gallery: gal, selections: initialSelections, loading: false });
+    }
+
+    if (notifId) {
+      await safeFetchJson('/api/notifications/read', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        body: JSON.stringify({ id: notifId, slugs: galleries.map((g) => g.slug) }),
+      });
+      setNotifications((prev) => {
+        const next = prev.map((n) => (n.id === notifId ? { ...n, read: true } : n));
+        const unread = next.filter((n) => !n.read).length;
+        setUnreadCount(unread);
+        updatePwaBadge(unread);
+        return next;
+      });
+    }
+  };
+
   const handleSignInSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     await verifyEmail(emailInput);
@@ -301,6 +510,18 @@ export function DashboardPage() {
     setAccessState(null);
     setEmailInput('');
     setActiveTab('galleries');
+    setGalleries([]);
+    setNotifications([]);
+    setUnreadCount(0);
+    updatePwaBadge(0);
+    setReviewModal(null);
+    setCsvNotice('');
+    setBackupNotice('');
+    setZipProgress(null);
+    setApprovedEmails([]);
+    setGalleryCounts({});
+    setShowNotificationsPanel(false);
+    knownNotifIdsRef.current = null;
   };
 
   const handleTestFolder = async (useSample = false) => {
@@ -331,9 +552,7 @@ export function DashboardPage() {
         previews: res.files.slice(0, 4),
         message:
           res.source === 'sample-fallback'
-            ? `Ready with ${res.files.length} sample proof images (${
-                res.notice || 'sample fallback mode'
-              }).`
+            ? `Ready with ${res.files.length} sample proof images.`
             : `Verified ${res.files.length} images from Google Drive folder.`,
       });
     }
@@ -383,12 +602,12 @@ export function DashboardPage() {
         targetCount: validTarget,
         createdAt: now,
         submittedAt: null,
-        whatsappNumber: whatsappNumber.trim(),
+        whatsappNumber: '',
         passcodeHash,
         hasPasscode: Boolean(passcodeHash),
       };
 
-      await saveStudioProfile(accessState.checkedEmail, cleanStudio, whatsappNumber.trim());
+      await saveStudioProfile(accessState.checkedEmail, cleanStudio, '');
       await saveGallery(gallery);
 
       await fetch('/api/galleries', {
@@ -504,7 +723,8 @@ export function DashboardPage() {
     }
   };
 
-  const handleDownloadCsv = async (slug: string) => {
+  const resolveEffectiveSelections = async (slug: string) => {
+    let serverRows: Array<{ filename: string; drive_file_id: string; selected_at: string }> = [];
     const res = await safeFetchJson<{
       selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
     }>(`/api/selections?slug=${encodeURIComponent(slug)}`);
@@ -514,18 +734,87 @@ export function DashboardPage() {
       Array.isArray(res.data?.selections) &&
       res.data.selections.length > 0
     ) {
-      await replaceSelections(slug, res.data.selections);
+      serverRows = res.data.selections;
+      await replaceSelections(slug, serverRows);
+      if (accessState) {
+        const list = await listGalleries(
+          accessState.isAdmin ? undefined : accessState.checkedEmail
+        );
+        setGalleries(list);
+      }
     }
 
-    const rows = await getSelections(slug);
-    downloadSelectionsCsv(
-      slug,
-      rows.map((r) => ({
-        filename: r.filename,
-        drive_file_id: r.driveFileId,
-        selected_at: r.selectedAt,
-      }))
-    );
+    const localRows = await getSelections(slug);
+    const notifRows =
+      notifications.find(
+        (n) => n.gallerySlug === slug && Array.isArray(n.selections) && n.selections.length > 0
+      )?.selections || [];
+    const modalRows =
+      reviewModal && reviewModal.gallery.slug === slug ? reviewModal.selections : [];
+
+    return localRows.length > 0
+      ? localRows.map((r) => ({
+          filename: r.filename,
+          drive_file_id: r.driveFileId,
+          selected_at: r.selectedAt,
+        }))
+      : serverRows.length > 0
+        ? serverRows
+        : modalRows.length > 0
+          ? modalRows.map((r) => ({
+              filename: r.filename,
+              drive_file_id: r.driveFileId,
+              selected_at: r.selectedAt,
+            }))
+          : notifRows;
+  };
+
+  const handleDownloadCsv = async (slug: string) => {
+    setCsvNotice('');
+    const effectiveRows = await resolveEffectiveSelections(slug);
+
+    if (effectiveRows.length === 0) {
+      setCsvNotice(
+        `No selected photos found yet for "${slug}". Ask your client to tap Submit Selection on the gallery link, or tap Sync to refresh.`
+      );
+      return;
+    }
+
+    downloadSelectionsCsv(slug, effectiveRows);
+  };
+
+  const handleDownloadZip = async (slug: string) => {
+    if (zipProgress) return;
+    setCsvNotice('');
+    const effectiveRows = await resolveEffectiveSelections(slug);
+
+    if (effectiveRows.length === 0) {
+      setCsvNotice(
+        `No selected photos found yet for "${slug}". Ask your client to tap Submit Selection on the gallery link, or tap Sync to refresh.`
+      );
+      return;
+    }
+
+    setZipProgress({ slug, completed: 0, total: effectiveRows.length });
+    try {
+      const result = await downloadSelectedPhotosZip(
+        slug,
+        effectiveRows,
+        getAuthHeaders(),
+        (completed, total) => setZipProgress({ slug, completed, total })
+      );
+      if (result.addedCount === 0) {
+        setCsvNotice(
+          'Could not package the selected Drive images into a ZIP. Confirm the Google Drive folder is shared as "Anyone with the link can view".'
+        );
+      } else if (result.skippedCount > 0) {
+        setCsvNotice(
+          `Downloaded ZIP with ${result.addedCount} selected photos (${result.skippedCount} skipped because Drive access was unavailable).`
+        );
+      }
+    } finally {
+      setZipProgress(null);
+    }
   };
 
   const handleDeleteGallery = async (slug: string) => {
@@ -552,8 +841,8 @@ export function DashboardPage() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-    setBackupNotice('Downloaded SQLite binary backup.');
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    setBackupNotice('Downloaded studio backup (.sqlite).');
   };
 
   const handleExportJson = async () => {
@@ -566,8 +855,8 @@ export function DashboardPage() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-    setBackupNotice('Downloaded full JSON backup.');
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    setBackupNotice('Downloaded studio backup (.json).');
   };
 
   const handleImportSqlite = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -576,12 +865,12 @@ export function DashboardPage() {
     try {
       const buf = await file.arrayBuffer();
       await importSqliteBinary(new Uint8Array(buf));
-      setBackupNotice('Restored SQLite WASM database from file.');
+      setBackupNotice('Restored studio galleries and selections from backup file.');
       if (accessState) {
         await loadWorkspaceData(accessState.checkedEmail, accessState.isAdmin);
       }
     } catch {
-      setBackupNotice('Could not restore SQLite file. Ensure it is a valid .sqlite backup.');
+      setBackupNotice('Could not restore backup file. Ensure it is a valid .sqlite backup.');
     } finally {
       if (sqliteInputRef.current) sqliteInputRef.current.value = '';
     }
@@ -629,7 +918,7 @@ export function DashboardPage() {
             Sign in to Studio Dashboard
           </h1>
           <p className="mt-2 text-sm leading-relaxed text-[#64748B] dark:text-[#A9BCD1]">
-            Enter your approved photographer email address to create unlimited galleries, connect Google Drive folders, and export client selections.
+            Enter your approved photographer email address to let clients select photos from your Google Drive folders, receive their picked list, and export CSV or ZIP.
           </p>
 
           <form onSubmit={handleSignInSubmit} className="mt-6 space-y-4">
@@ -770,7 +1059,7 @@ export function DashboardPage() {
                   : 'text-[#64748B] hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white'
               }`}
             >
-              WASM Backup
+              Backup &amp; Export
             </button>
             {accessState.isAdmin && (
               <button
@@ -789,6 +1078,25 @@ export function DashboardPage() {
 
           <button
             type="button"
+            onClick={() => setShowNotificationsPanel((v) => !v)}
+            aria-label="Toggle submission notifications"
+            className="relative inline-flex min-h-[40px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] bg-white px-3.5 py-2 text-xs font-semibold text-[#101E35] whitespace-nowrap shrink-0 transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:bg-[#101E35] dark:text-white dark:hover:bg-[#0B1425]"
+          >
+            {unreadCount > 0 ? (
+              <BellRing className="h-4 w-4 text-[#00C8F0]" />
+            ) : (
+              <Bell className="h-4 w-4 text-[#64748B] dark:text-[#A9BCD1]" />
+            )}
+            <span>Alerts</span>
+            {unreadCount > 0 && (
+              <span className="inline-flex min-w-[20px] items-center justify-center rounded-md bg-[#00C8F0] px-1.5 py-0.5 font-mono text-[11px] font-bold text-[#0B1425]">
+                {unreadCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={handleSignOut}
             className="inline-flex min-h-[40px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] bg-white px-3.5 py-2 text-xs font-medium text-[#64748B] whitespace-nowrap shrink-0 transition-colors hover:text-[#101E35] dark:border-[#263B55] dark:bg-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white"
           >
@@ -797,6 +1105,124 @@ export function DashboardPage() {
           </button>
         </div>
       </div>
+
+      {/* PWA App & Submission Notifications Strip */}
+      <div className="mt-5 flex flex-col gap-3 rounded-[16px] border border-[#DCE6F0] bg-[#EAF4FA]/70 px-4 py-3.5 dark:border-[#263B55] dark:bg-[#101E35] sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0">
+          <p className="text-xs font-semibold text-[#101E35] dark:text-white">
+            Receive client submissions directly in Studio Dashboard
+          </p>
+          <p className="mt-0.5 text-xs text-[#64748B] dark:text-[#A9BCD1]">
+            Install Axiozent Pick on your phone or desktop and allow alerts to get notified as soon as clients share their selected photo list.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <PWAInstallButton label="Install Studio App" compact />
+          {notifPermission === 'granted' ? (
+            <span className="inline-flex min-h-[40px] items-center gap-1.5 rounded-[10px] border border-[#16A36A]/35 bg-[#16A36A]/10 px-3 py-1.5 text-xs font-semibold text-[#16A36A]">
+              <Check className="h-3.5 w-3.5" />
+              <span>Alerts Enabled</span>
+            </span>
+          ) : notifPermission === 'denied' ? (
+            <span className="text-xs font-medium text-[#64748B] dark:text-[#A9BCD1]">
+              Enable alerts in browser site settings
+            </span>
+          ) : notifPermission === 'default' ? (
+            <button
+              type="button"
+              onClick={handleEnableNotifications}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-[10px] bg-[#101E35] px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425]"
+            >
+              <Bell className="h-3.5 w-3.5" />
+              <span>Enable Submission Alerts</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Incoming Submission Notifications Panel */}
+      {(showNotificationsPanel || unreadCount > 0) && notifications.length > 0 && (
+        <section
+          aria-label="Submission notifications"
+          className="mt-4 rounded-[18px] border border-[#DCE6F0] bg-white p-5 dark:border-[#263B55] dark:bg-[#101E35]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <BellRing className="h-4 w-4 text-[#00C8F0]" />
+              <h2 className="font-display text-base font-bold text-[#101E35] dark:text-white">
+                Client Submission Notifications
+              </h2>
+              {unreadCount > 0 && (
+                <span className="font-mono text-xs font-semibold text-[#24517D] dark:text-[#00C8F0]">
+                  · {unreadCount} new
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {unreadCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleMarkAllNotificationsRead}
+                  className="text-xs font-medium text-[#24517D] hover:underline dark:text-[#00C8F0]"
+                >
+                  Mark all read
+                </button>
+              )}
+              {showNotificationsPanel && (
+                <button
+                  type="button"
+                  onClick={() => setShowNotificationsPanel(false)}
+                  className="text-xs text-[#64748B] hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white"
+                >
+                  Hide
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="mt-3 divide-y divide-[#DCE6F0] dark:divide-[#263B55]">
+            {notifications.slice(0, 8).map((notif) => {
+              const matchedGal = galleries.find((g) => g.slug === notif.gallerySlug);
+              return (
+                <div
+                  key={notif.id}
+                  className="flex flex-col gap-2.5 py-3 first:pt-1 last:pb-1 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-[#101E35] dark:text-white">
+                      {notif.clientName}
+                      {!notif.read && (
+                        <span className="ml-2 font-mono text-[11px] font-semibold text-[#00C8F0]">
+                          New
+                        </span>
+                      )}
+                    </p>
+                    <p className="mt-0.5 text-xs text-[#64748B] dark:text-[#A9BCD1]">
+                      <span className="font-mono font-medium text-[#101E35] dark:text-white">
+                        {notif.selectedCount} photo{notif.selectedCount === 1 ? '' : 's'}
+                      </span>{' '}
+                      submitted · {notif.studioName} ·{' '}
+                      {new Date(notif.submittedAt).toLocaleString()}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {matchedGal && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenReviewModal(matchedGal, notif.id)}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[10px] bg-[#101E35] px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425]"
+                      >
+                        <Images className="h-3.5 w-3.5" />
+                        <span>View Submitted Picks</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Tab Content */}
       <div className="mt-8">
@@ -813,13 +1239,13 @@ export function DashboardPage() {
           <section className="rounded-[20px] border border-[#DCE6F0] bg-white p-6 dark:border-[#263B55] dark:bg-[#101E35] sm:p-8">
             <div className="flex items-center gap-2 text-xs font-medium text-[#24517D] dark:text-[#00C8F0]">
               <Database className="h-4 w-4" />
-              <span>WebAssembly SQLite + IndexedDB</span>
+              <span>Studio Data Portability</span>
             </div>
             <h2 className="mt-2 font-display text-xl font-bold text-[#101E35] dark:text-white">
-              Local Database Backup &amp; Restore
+              Gallery Backup &amp; Restore
             </h2>
             <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[#64748B] dark:text-[#A9BCD1]">
-              All approved emails, studio profiles, galleries, and client selections are stored locally in SQLite WASM persisted to IndexedDB. Export or restore portable backups anytime.
+              Keep portable offline backups of your studio galleries, approved emails, and client selection lists anytime—or restore from a previous backup.
             </p>
 
             <div className="mt-6 flex flex-wrap gap-3">
@@ -829,7 +1255,7 @@ export function DashboardPage() {
                 className="inline-flex min-h-[44px] items-center gap-2 rounded-[12px] bg-[#101E35] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425]"
               >
                 <Download className="h-4 w-4" />
-                <span>Download .sqlite Backup</span>
+                <span>Download Studio Backup (.sqlite)</span>
               </button>
 
               <button
@@ -838,7 +1264,7 @@ export function DashboardPage() {
                 className="inline-flex min-h-[44px] items-center gap-2 rounded-[12px] border border-[#DCE6F0] bg-[#F5F8FC] px-5 py-2.5 text-sm font-semibold text-[#101E35] transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
               >
                 <Download className="h-4 w-4" />
-                <span>Download .json Backup</span>
+                <span>Download JSON Backup</span>
               </button>
 
               <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-[12px] border border-[#DCE6F0] bg-[#F5F8FC] px-5 py-2.5 text-sm font-semibold text-[#101E35] transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white">
@@ -884,7 +1310,7 @@ export function DashboardPage() {
                   Create Client Gallery
                 </h2>
                 <p className="mt-1 text-xs text-[#64748B] dark:text-[#A9BCD1]">
-                  Link a Google Drive folder to generate a mobile selection URL.
+                  Let clients browse and pick photos from your Google Drive folder and share the final list back with you.
                 </p>
 
                 <div className="mt-5 space-y-4">
@@ -983,33 +1409,19 @@ export function DashboardPage() {
                     )}
                   </div>
 
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <div>
-                      <label className="block text-xs font-medium text-[#101E35] dark:text-white">
-                        Selection Target (Optional)
-                      </label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={10000}
-                        value={targetCount}
-                        onChange={(e) => setTargetCount(e.target.value)}
-                        placeholder="e.g. 50"
-                        className="mt-1.5 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3.5 py-2.5 font-mono text-sm text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-[#101E35] dark:text-white">
-                        Studio WhatsApp (Optional)
-                      </label>
-                      <input
-                        type="tel"
-                        value={whatsappNumber}
-                        onChange={(e) => setWhatsappNumber(e.target.value)}
-                        placeholder="+15551234567"
-                        className="mt-1.5 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3.5 py-2.5 font-mono text-sm text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
-                      />
-                    </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#101E35] dark:text-white">
+                      Selection Target (Optional)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10000}
+                      value={targetCount}
+                      onChange={(e) => setTargetCount(e.target.value)}
+                      placeholder="e.g. 50"
+                      className="mt-1.5 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3.5 py-2.5 font-mono text-sm text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                    />
                   </div>
 
                   <div>
@@ -1087,6 +1499,20 @@ export function DashboardPage() {
                 </div>
               </div>
 
+              {csvNotice && (
+                <div className="mt-4 flex items-start justify-between gap-3 rounded-[14px] border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-4 py-3 text-xs text-[#101E35] dark:text-white">
+                  <p>{csvNotice}</p>
+                  <button
+                    type="button"
+                    aria-label="Dismiss notice"
+                    onClick={() => setCsvNotice('')}
+                    className="shrink-0 text-[#64748B] hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              )}
+
               {filteredGalleries.length === 0 ? (
                 <div className="mt-4 rounded-[20px] border border-[#DCE6F0] bg-white p-10 text-center dark:border-[#263B55] dark:bg-[#101E35]">
                   <p className="font-display text-base font-semibold text-[#101E35] dark:text-white">
@@ -1154,6 +1580,15 @@ export function DashboardPage() {
                         <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#DCE6F0] pt-4 dark:border-[#263B55]">
                           <button
                             type="button"
+                            onClick={() => handleOpenReviewModal(gal)}
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] bg-[#101E35] px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425]"
+                          >
+                            <Images className="h-3.5 w-3.5" />
+                            <span>View Picks ({count})</span>
+                          </button>
+
+                          <button
+                            type="button"
                             onClick={() => handleCopyLink(gal)}
                             className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-1.5 text-xs font-semibold text-[#101E35] whitespace-nowrap transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
                           >
@@ -1173,10 +1608,25 @@ export function DashboardPage() {
                           <button
                             type="button"
                             onClick={() => handleDownloadCsv(gal.slug)}
-                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] bg-[#101E35] px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425]"
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] px-3 py-1.5 text-xs font-medium text-[#101E35] whitespace-nowrap transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:text-white dark:hover:bg-[#0B1425]"
                           >
                             <Download className="h-3.5 w-3.5" />
-                            <span>Download CSV</span>
+                            <span>CSV</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={zipProgress !== null}
+                            onClick={() => handleDownloadZip(gal.slug)}
+                            title="Download a ZIP archive containing only the client's selected photos"
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] px-3 py-1.5 text-xs font-medium text-[#101E35] whitespace-nowrap transition-colors hover:bg-[#EAF4FA] disabled:opacity-50 dark:border-[#263B55] dark:text-white dark:hover:bg-[#0B1425]"
+                          >
+                            <Archive className="h-3.5 w-3.5" />
+                            <span>
+                              {zipProgress?.slug === gal.slug
+                                ? `Zipping ${zipProgress.completed}/${zipProgress.total}`
+                                : 'ZIP'}
+                            </span>
                           </button>
 
                           <button
@@ -1337,38 +1787,23 @@ export function DashboardPage() {
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-[#101E35] dark:text-white">
-                    Target Count
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={10000}
-                    value={editingGallery.targetCount ?? ''}
-                    onChange={(e) =>
-                      setEditingGallery({
-                        ...editingGallery,
-                        targetCount: e.target.value ? Number(e.target.value) : null,
-                      })
-                    }
-                    className="mt-1 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-2 font-mono text-sm text-[#101E35] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-[#101E35] dark:text-white">
-                    Studio WhatsApp
-                  </label>
-                  <input
-                    type="tel"
-                    value={editingGallery.whatsappNumber}
-                    onChange={(e) =>
-                      setEditingGallery({ ...editingGallery, whatsappNumber: e.target.value })
-                    }
-                    className="mt-1 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-2 font-mono text-sm text-[#101E35] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
-                  />
-                </div>
+              <div>
+                <label className="block text-xs font-medium text-[#101E35] dark:text-white">
+                  Target Count
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={10000}
+                  value={editingGallery.targetCount ?? ''}
+                  onChange={(e) =>
+                    setEditingGallery({
+                      ...editingGallery,
+                      targetCount: e.target.value ? Number(e.target.value) : null,
+                    })
+                  }
+                  className="mt-1 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-2 font-mono text-sm text-[#101E35] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                />
               </div>
 
               <div className="border-t border-[#DCE6F0] pt-3 dark:border-[#263B55]">
@@ -1435,6 +1870,138 @@ export function DashboardPage() {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Visual Client Selection Review Modal */}
+      {reviewModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Submitted picks for ${reviewModal.gallery.clientName}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+        >
+          <div className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-[22px] border border-[#DCE6F0] bg-white shadow-2xl dark:border-[#263B55] dark:bg-[#101E35]">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#DCE6F0] px-6 py-4 dark:border-[#263B55]">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-[#24517D] dark:text-[#00C8F0]">
+                  {reviewModal.gallery.studioName}
+                  {reviewModal.gallery.submittedAt
+                    ? ` · Submitted ${new Date(reviewModal.gallery.submittedAt).toLocaleString()}`
+                    : ' · In progress'}
+                </p>
+                <h3 className="truncate font-display text-lg font-bold text-[#101E35] dark:text-white">
+                  {reviewModal.gallery.clientName} — {reviewModal.selections.length}
+                  {reviewModal.gallery.targetCount ? ` / ${reviewModal.gallery.targetCount}` : ''} Selected Photos
+                </h3>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleCopyFilenames(reviewModal.gallery.slug)}
+                  disabled={reviewModal.selections.length === 0}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] px-3 py-1.5 text-xs font-semibold text-[#101E35] transition-colors hover:bg-[#EAF4FA] disabled:opacity-45 dark:border-[#263B55] dark:text-white dark:hover:bg-[#0B1425]"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  <span>
+                    {copiedFilenamesSlug === reviewModal.gallery.slug
+                      ? 'Copied Names'
+                      : 'Copy Filenames'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadCsv(reviewModal.gallery.slug)}
+                  disabled={reviewModal.selections.length === 0}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-1.5 text-xs font-semibold text-[#101E35] transition-colors hover:bg-[#EAF4FA] disabled:opacity-45 dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white dark:hover:bg-[#1A2D4D]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Export CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadZip(reviewModal.gallery.slug)}
+                  disabled={reviewModal.selections.length === 0 || zipProgress !== null}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] bg-[#101E35] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#24517D] disabled:opacity-45 dark:bg-[#00C8F0] dark:text-[#0B1425]"
+                >
+                  <Archive className="h-3.5 w-3.5" />
+                  <span>
+                    {zipProgress?.slug === reviewModal.gallery.slug
+                      ? `Zipping ${zipProgress.completed}/${zipProgress.total}`
+                      : 'Download ZIP'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="Close submission review"
+                  onClick={() => setReviewModal(null)}
+                  className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-[#64748B] hover:bg-[#EAF4FA] dark:text-[#A9BCD1] dark:hover:bg-[#0B1425]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6">
+              {csvNotice && (
+                <div className="mb-4 flex items-start justify-between gap-3 rounded-[12px] border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-4 py-2.5 text-xs text-[#101E35] dark:text-white">
+                  <p>{csvNotice}</p>
+                  <button
+                    type="button"
+                    aria-label="Dismiss notice"
+                    onClick={() => setCsvNotice('')}
+                    className="shrink-0 text-[#64748B] hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              )}
+              {reviewModal.loading ? (
+                <p className="text-sm text-[#64748B] dark:text-[#A9BCD1]">
+                  Syncing latest submitted photos...
+                </p>
+              ) : reviewModal.selections.length === 0 ? (
+                <div className="rounded-[16px] border border-[#DCE6F0] bg-[#F5F8FC] p-8 text-center dark:border-[#263B55] dark:bg-[#0B1425]">
+                  <p className="font-display text-base font-semibold text-[#101E35] dark:text-white">
+                    No photos selected yet
+                  </p>
+                  <p className="mt-1 text-xs text-[#64748B] dark:text-[#A9BCD1]">
+                    When the client selects and submits photos from the gallery link, their thumbnails and filenames appear here automatically.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
+                  {reviewModal.selections.map((item) => {
+                    const urls = resolvePhotoUrls(item.driveFileId);
+                    return (
+                      <article
+                        key={item.driveFileId}
+                        className="overflow-hidden rounded-[14px] border border-[#DCE6F0] bg-[#F5F8FC] dark:border-[#263B55] dark:bg-[#0B1425]"
+                      >
+                        <img
+                          src={urls.thumbnailUrl}
+                          alt={item.filename}
+                          loading="lazy"
+                          decoding="async"
+                          className="aspect-[4/3] w-full object-cover"
+                          referrerPolicy="no-referrer"
+                        />
+                        <div className="px-2.5 py-2">
+                          <p className="truncate font-mono text-xs font-medium text-[#101E35] dark:text-white">
+                            {item.filename}
+                          </p>
+                          <p className="mt-0.5 truncate font-mono text-[10px] text-[#64748B] dark:text-[#A9BCD1]">
+                            {new Date(item.selectedAt).toLocaleDateString()}
+                          </p>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </main>

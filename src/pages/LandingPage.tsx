@@ -4,24 +4,24 @@ import { ArrowRight, ChevronDown, Database, FolderCheck, Smartphone, FileSpreads
 
 const FAQS = [
   {
-    q: 'Is Axiozent Pick truly 100% free with unlimited galleries?',
-    a: 'Yes. Approved studio emails can create unlimited client galleries with zero per-gallery fees, storage markups, or commission cuts. The platform is sustained solely by clean, non-overlapping AdSense slots.',
+    q: 'Is Axiozent Pick really free with unlimited galleries?',
+    a: 'Yes. Approved studio accounts can create unlimited client galleries with zero per-gallery fees, storage limits, or commissions. Clean, non-overlapping sponsor placements keep the platform free for studios.',
   },
   {
-    q: 'How does Google Drive integration work without re-uploading?',
-    a: 'Share a public or link-viewable Google Drive folder URL in your Studio Dashboard. Axiozent Pick extracts the folder ID and reads filenames and thumbnails via Google Drive API v3 without copying your RAW or high-res files.',
+    q: 'How do clients select images from my Google Drive?',
+    a: 'Paste any shareable Google Drive folder link in your Studio Dashboard to create a client gallery link. Your photos load directly from Drive without re-uploading your files.',
   },
   {
-    q: 'Where are my gallery records and selections stored?',
-    a: 'Your studio profile, approved email list, galleries, and selections run inside a WebAssembly SQLite database persisted locally in your browser IndexedDB, with one-click .sqlite/.json backup exports and optional server sync for client link sharing.',
+    q: 'How do I receive my client’s photo selection list?',
+    a: 'When your client finishes picking their favorites and taps Submit Selection, you receive an instant alert in your Studio Dashboard with visual previews, a downloadable CSV list, and a one-click ZIP download of only the selected images.',
   },
   {
-    q: 'What format does the CSV export use?',
-    a: 'Every gallery exports a standard UTF-8 CSV containing exact columns: filename,drive_file_id,selected_at—ready for Lightroom, Capture One, or Finder/Explorer filtering.',
+    q: 'Can I download only the photos my client picked as a ZIP?',
+    a: 'Yes. Inside your Studio Dashboard, click ZIP on any submitted gallery to bundle and download only your client’s selected photos—or export the CSV filename list for Lightroom or Capture One.',
   },
   {
-    q: 'How do photographers get their email approved?',
-    a: 'Visit the Studio Dashboard and enter your email. If your studio email is not yet enabled, use the one-click WhatsApp or Email request button to notify the studio administrator.',
+    q: 'How do photographers enable Studio Dashboard access?',
+    a: 'Go to the Studio Dashboard and enter your email address. If your studio email is not enabled yet, click Request Access to contact the team for quick onboarding.',
   },
 ];
 
@@ -42,10 +42,10 @@ export function LandingPage() {
                 className="mt-3 font-display text-4xl font-bold tracking-tight text-[#101E35] dark:text-white sm:text-5xl"
                 style={{ textWrap: 'balance' }}
               >
-                Zero-commission photo selection straight from Google Drive.
+                Let clients select photos from your Drive and share the list with you.
               </h1>
               <p className="mt-5 max-w-xl text-base leading-relaxed text-[#64748B] dark:text-[#A9BCD1] sm:text-lg">
-                Give clients a fast, watermarked mobile gallery linked to your Drive folder, track live picks in WebAssembly SQLite, and export clean CSV lists in one click.
+                Turn any Google Drive folder into a fast, watermarked mobile gallery. Clients mark their favorites, send the selection list back to your Studio Dashboard, and let you export a CSV or ZIP of only the picked photos.
               </p>
               <div className="mt-8 flex flex-wrap items-center gap-4">
                 <Link
@@ -68,7 +68,7 @@ export function LandingPage() {
               <div className="relative h-full min-h-[260px] overflow-hidden rounded-[24px] border border-[#DCE6F0] bg-white shadow-sm dark:border-[#263B55] dark:bg-[#101E35]">
                 <img
                   src="/src/assets/images/hero_studio_culling_1797083684236.jpg"
-                  alt="Axiozent Pick photography culling studio workspace"
+                  alt="Axiozent Pick photography selection workspace"
                   className="h-full w-full object-cover lg:h-full"
                   referrerPolicy="no-referrer"
                 />
@@ -91,23 +91,23 @@ export function LandingPage() {
                 0 MB
               </p>
               <p className="mt-1 text-sm text-[#64748B] dark:text-[#A9BCD1]">
-                Duplicate cloud uploads needed
+                Extra photo uploads needed
               </p>
             </div>
             <div>
               <p className="font-mono text-2xl font-semibold text-[#101E35] dark:text-white tabular-nums">
-                WASM
+                Drive
               </p>
               <p className="mt-1 text-sm text-[#64748B] dark:text-[#A9BCD1]">
-                SQLite + IndexedDB local storage
+                Works directly from your folder
               </p>
             </div>
             <div>
               <p className="font-mono text-2xl font-semibold text-[#101E35] dark:text-white tabular-nums">
-                CSV
+                ZIP + CSV
               </p>
               <p className="mt-1 text-sm text-[#64748B] dark:text-[#A9BCD1]">
-                Instant filename &amp; Drive ID export
+                Download picked images or list
               </p>
             </div>
           </div>
@@ -124,7 +124,7 @@ export function LandingPage() {
             className="mt-2 font-display text-3xl font-bold tracking-tight text-[#101E35] dark:text-white"
             style={{ textWrap: 'balance' }}
           >
-            Built for fast client culling in three clear steps
+            From your Google Drive folder to final client picks in three steps
           </h2>
         </div>
 
@@ -135,10 +135,10 @@ export function LandingPage() {
               <FolderCheck className="h-5 w-5 text-[#24517D] dark:text-[#00C8F0]" />
             </div>
             <h3 className="mt-5 font-display text-xl font-semibold text-[#101E35] dark:text-white">
-              Connect Drive Folder
+              Link Your Drive Folder
             </h3>
             <p className="mt-2.5 text-sm leading-relaxed text-[#64748B] dark:text-[#A9BCD1]">
-              Paste any link-shared Google Drive folder URL on your Studio Dashboard. Axiozent Pick extracts the folder ID and verifies image access instantly.
+              Paste your shareable Google Drive folder link in the Studio Dashboard and optionally set a target photo count or client password.
             </p>
           </div>
 
@@ -148,10 +148,10 @@ export function LandingPage() {
               <Smartphone className="h-5 w-5 text-[#24517D] dark:text-[#00C8F0]" />
             </div>
             <h3 className="mt-5 font-display text-xl font-semibold text-[#101E35] dark:text-white">
-              Clients Pick on Mobile
+              Clients Select &amp; Submit
             </h3>
             <p className="mt-2.5 text-sm leading-relaxed text-[#64748B] dark:text-[#A9BCD1]">
-              Send your short shareable link. Clients browse a responsive proof grid with studio watermark overlays, filter picks, and submit with one tap.
+              Send the gallery link to your client. They view watermarked previews on phone or desktop, mark their favorites, and share the list back with you.
             </p>
           </div>
 
@@ -161,16 +161,16 @@ export function LandingPage() {
               <FileSpreadsheet className="h-5 w-5 text-[#24517D] dark:text-[#00C8F0]" />
             </div>
             <h3 className="mt-5 font-display text-xl font-semibold text-[#101E35] dark:text-white">
-              Export Final CSV
+              Export List or Download ZIP
             </h3>
             <p className="mt-2.5 text-sm leading-relaxed text-[#64748B] dark:text-[#A9BCD1]">
-              Download a clean CSV containing <span className="font-mono text-xs">filename,drive_file_id,selected_at</span> to pull your client&apos;s exact selects into editing.
+              Receive instant submission alerts in your Studio app, export the filename CSV, or zip and download only the photos your client selected.
             </p>
           </div>
         </div>
       </section>
 
-      {/* Privacy & Architecture */}
+      {/* Privacy & Control */}
       <section
         id="privacy"
         className="border-y border-[#DCE6F0] bg-white py-16 dark:border-[#263B55] dark:bg-[#101E35]/60 lg:py-24"
@@ -178,34 +178,34 @@ export function LandingPage() {
         <div className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-10 px-4 sm:px-6 lg:grid-cols-12">
           <div className="lg:col-span-7">
             <p className="text-xs font-medium text-[#24517D] dark:text-[#00C8F0]">
-              Privacy &amp; Architecture
+              Privacy &amp; Control
             </p>
             <h2
               className="mt-2 font-display text-3xl font-bold tracking-tight text-[#101E35] dark:text-white"
               style={{ textWrap: 'balance' }}
             >
-              Client-first WebAssembly SQLite. Zero media lock-in.
+              Your photos stay in your Google Drive. Always under your studio&apos;s control.
             </h2>
             <p className="mt-4 text-base leading-relaxed text-[#64748B] dark:text-[#A9BCD1]">
-              Unlike traditional proofing platforms that store your client galleries behind recurring subscriptions, Axiozent Pick runs SQLite compiled to WebAssembly directly in your browser and persists records to IndexedDB.
+              Keep your original photography safe inside your own Google Drive account without paying recurring proofing storage fees or re-uploading thousands of frames.
             </p>
             <div className="mt-8 grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="rounded-[16px] border border-[#DCE6F0] bg-[#F5F8FC] p-5 dark:border-[#263B55] dark:bg-[#0B1425]">
                 <Database className="h-5 w-5 text-[#24517D] dark:text-[#00C8F0]" />
                 <h3 className="mt-3 font-display text-base font-semibold text-[#101E35] dark:text-white">
-                  Portable .sqlite &amp; .json Backups
+                  Installable Studio App
                 </h3>
                 <p className="mt-1.5 text-xs leading-relaxed text-[#64748B] dark:text-[#A9BCD1]">
-                  Export your entire studio database or email allowlist anytime, and restore it across machines with zero lock-in.
+                  Save Axiozent Pick to your phone or desktop to get instant submission alerts, review client picks visually, and export portable backups.
                 </p>
               </div>
               <div className="rounded-[16px] border border-[#DCE6F0] bg-[#F5F8FC] p-5 dark:border-[#263B55] dark:bg-[#0B1425]">
                 <FolderCheck className="h-5 w-5 text-[#24517D] dark:text-[#00C8F0]" />
                 <h3 className="mt-3 font-display text-base font-semibold text-[#101E35] dark:text-white">
-                  Read-Only Drive Streaming
+                  Passcodes &amp; Watermarks
                 </h3>
                 <p className="mt-1.5 text-xs leading-relaxed text-[#64748B] dark:text-[#A9BCD1]">
-                  Photos stream straight from Google Drive thumbnails. Your original files never leave your own Drive account.
+                  Every client gallery overlays your studio name across previews and supports optional gallery passwords before photos open.
                 </p>
               </div>
             </div>

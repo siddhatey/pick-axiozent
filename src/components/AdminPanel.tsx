@@ -115,7 +115,7 @@ export function AdminPanel({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   };
 
   const handleImportAllowlist = async (e: React.ChangeEvent<HTMLInputElement>) => {

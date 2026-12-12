@@ -3,12 +3,150 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
+import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      VitePWA({
+        registerType: 'autoUpdate',
+        includeAssets: [
+          'assets/aistudio/apple-touch-icon_dfcfc9c5.png',
+          'assets/aistudio/favicon-32x32_9a9a0b5d.png',
+          'assets/aistudio/favicon-16x16_b9dda422.png',
+          'pwa-maskable-512x512.png',
+          'sql-wasm.wasm',
+        ],
+        manifest: {
+          id: '/',
+          name: 'Axiozent Pick',
+          short_name: 'AxiozentPick',
+          description:
+            'Let clients pick their favorite photos directly from your Google Drive folder and share their final selection list with you.',
+          start_url: '/',
+          scope: '/',
+          display: 'standalone',
+          orientation: 'any',
+          background_color: '#F5F8FC',
+          theme_color: '#101E35',
+          categories: ['photography', 'productivity'],
+          shortcuts: [
+            {
+              name: 'Studio Dashboard',
+              short_name: 'Dashboard',
+              url: '/dashboard',
+              icons: [
+                {
+                  src: '/assets/aistudio/android-chrome-192x192_5ed8f5a7.png',
+                  sizes: '192x192',
+                  type: 'image/png',
+                },
+              ],
+            },
+            {
+              name: 'Demo Gallery',
+              short_name: 'Demo',
+              url: '/g/demo-editorial-wedding',
+              icons: [
+                {
+                  src: '/assets/aistudio/android-chrome-192x192_5ed8f5a7.png',
+                  sizes: '192x192',
+                  type: 'image/png',
+                },
+              ],
+            },
+          ],
+          icons: [
+            {
+              src: '/assets/aistudio/android-chrome-192x192_5ed8f5a7.png',
+              sizes: '192x192',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: '/assets/aistudio/android-chrome-512x512_be7c0557.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: '/pwa-maskable-512x512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'maskable',
+            },
+          ],
+        },
+        workbox: {
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,wasm}'],
+          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+          navigateFallbackDenylist: [/^\/api\//],
+          runtimeCaching: [
+            {
+              urlPattern: /^https:\/\/(drive\.google\.com\/thumbnail|[^/]+\.googleusercontent\.com)\/.*/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'drive-thumbnails-cache',
+                expiration: {
+                  maxEntries: 300,
+                  maxAgeSeconds: 60 * 60 * 24 * 7,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: /\/src\/assets\/images\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'sample-proof-images',
+                expiration: {
+                  maxEntries: 30,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'google-fonts-cache',
+                expiration: {
+                  maxEntries: 10,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'gstatic-fonts-cache',
+                expiration: {
+                  maxEntries: 10,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+          ],
+        },
+        devOptions: {
+          enabled: true,
+          type: 'module',
+        },
+      }),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

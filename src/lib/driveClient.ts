@@ -17,6 +17,22 @@ const SAMPLE_ASSETS = [
   '/src/assets/images/hero_studio_culling_1797083684236.jpg',
 ];
 
+export function resolvePhotoUrls(driveFileId: string): {
+  thumbnailUrl: string;
+  previewUrl: string;
+} {
+  if (driveFileId.startsWith('sample_drive_id_')) {
+    const num = Number.parseInt(driveFileId.replace('sample_drive_id_', ''), 10);
+    const idx = Number.isFinite(num) && num > 0 ? (num - 1) % SAMPLE_ASSETS.length : 0;
+    const asset = SAMPLE_ASSETS[idx];
+    return { thumbnailUrl: asset, previewUrl: asset };
+  }
+  return {
+    thumbnailUrl: `https://drive.google.com/thumbnail?id=${encodeURIComponent(driveFileId)}&sz=w600`,
+    previewUrl: `https://drive.google.com/thumbnail?id=${encodeURIComponent(driveFileId)}&sz=w1600`,
+  };
+}
+
 export function buildClientSamplePhotos(count = 30): DrivePhoto[] {
   const scenes = [
     'Ceremony_Arch',
@@ -166,7 +182,7 @@ export async function fetchDriveFilesClient(
           });
         }
         pageToken = payload.nextPageToken;
-      } while (pageToken && files.length < 500);
+      } while (pageToken && files.length < 2000);
 
       return {
         ok: true,

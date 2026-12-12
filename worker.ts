@@ -1,6 +1,7 @@
 interface KVNamespaceLike {
   get(key: string): Promise<string | null>;
   put(key: string, value: string): Promise<void>;
+  delete?(key: string): Promise<void>;
 }
 
 interface AssetsBindingLike {
@@ -44,10 +45,23 @@ interface WorkerSelection {
   selected_at: string;
 }
 
+interface SubmissionNotification {
+  id: string;
+  gallerySlug: string;
+  ownerEmail: string;
+  studioName: string;
+  clientName: string;
+  selectedCount: number;
+  submittedAt: string;
+  read: boolean;
+  selections?: WorkerSelection[];
+}
+
 interface StoreState {
   allowlist: Record<string, AllowlistEntry>;
   galleries: Record<string, WorkerGallery>;
   selections: Record<string, WorkerSelection[]>;
+  notifications: SubmissionNotification[];
 }
 
 interface SessionPayload {
@@ -167,6 +181,7 @@ function createInitialStore(superAdmin: string): StoreState {
     selections: {
       'demo-editorial-wedding': [],
     },
+    notifications: [],
   };
 }
 
@@ -181,6 +196,7 @@ async function loadStore(env: WorkerEnv): Promise<StoreState> {
           allowlist: seedAllowlist(parsed.allowlist || {}, superAdmin),
           galleries: parsed.galleries || createInitialStore(superAdmin).galleries,
           selections: parsed.selections || {},
+          notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
         };
       }
     } catch {
@@ -191,6 +207,9 @@ async function loadStore(env: WorkerEnv): Promise<StoreState> {
     memoryStoreCache.data = createInitialStore(superAdmin);
   } else {
     memoryStoreCache.data.allowlist = seedAllowlist(memoryStoreCache.data.allowlist, superAdmin);
+    if (!Array.isArray(memoryStoreCache.data.notifications)) {
+      memoryStoreCache.data.notifications = [];
+    }
   }
   return memoryStoreCache.data;
 }
@@ -203,6 +222,210 @@ async function saveStore(env: WorkerEnv, data: StoreState): Promise<void> {
     } catch {
       // ignore KV write errors in fallback
     }
+  }
+}
+
+function selectionKvKey(slug: string): string {
+  return `axz_sel:${slug}`;
+}
+
+function galleryKvKey(slug: string): string {
+  return `axz_gal:${slug}`;
+}
+
+function ownerGalleriesKvKey(email: string): string {
+  return `axz_owner_gals:${email.trim().toLowerCase()}`;
+}
+
+function ownerNotificationsKvKey(email: string): string {
+  return `axz_notif:${email.trim().toLowerCase()}`;
+}
+
+async function kvGetJson<T>(env: WorkerEnv, key: string): Promise<T | null> {
+  if (!env.AXIOZENT_KV) return null;
+  try {
+    const raw = await env.AXIOZENT_KV.get(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function kvPutJson(env: WorkerEnv, key: string, value: unknown): Promise<void> {
+  if (!env.AXIOZENT_KV) return;
+  try {
+    await env.AXIOZENT_KV.put(key, JSON.stringify(value));
+  } catch {
+    // ignore KV write errors
+  }
+}
+
+async function loadGallery(
+  env: WorkerEnv,
+  store: StoreState,
+  slug: string
+): Promise<WorkerGallery | null> {
+  const isolated = await kvGetJson<WorkerGallery>(env, galleryKvKey(slug));
+  if (isolated && isolated.slug === slug) {
+    return isolated;
+  }
+  return store.galleries[slug] || null;
+}
+
+async function saveGalleryIsolated(
+  env: WorkerEnv,
+  store: StoreState,
+  gallery: WorkerGallery
+): Promise<void> {
+  store.galleries[gallery.slug] = gallery;
+  if (!env.AXIOZENT_KV) {
+    await saveStore(env, store);
+    return;
+  }
+  const owner = gallery.ownerEmail.trim().toLowerCase();
+  const existingSlugs = (await kvGetJson<string[]>(env, ownerGalleriesKvKey(owner))) || [];
+  const nextSlugs = existingSlugs.includes(gallery.slug)
+    ? existingSlugs
+    : [gallery.slug, ...existingSlugs];
+  await Promise.all([
+    kvPutJson(env, galleryKvKey(gallery.slug), gallery),
+    kvPutJson(env, ownerGalleriesKvKey(owner), nextSlugs),
+  ]);
+}
+
+async function deleteGalleryIsolated(
+  env: WorkerEnv,
+  store: StoreState,
+  slug: string,
+  ownerEmail: string
+): Promise<void> {
+  const normalizedOwner = ownerEmail.trim().toLowerCase();
+  delete store.galleries[slug];
+  delete store.selections[slug];
+  if (!env.AXIOZENT_KV) {
+    await saveStore(env, store);
+    return;
+  }
+  const existingSlugs =
+    (await kvGetJson<string[]>(env, ownerGalleriesKvKey(normalizedOwner))) || [];
+  const nextSlugs = existingSlugs.filter((s) => s !== slug);
+  await Promise.all([
+    env.AXIOZENT_KV.delete?.(galleryKvKey(slug)).catch(() => {}),
+    env.AXIOZENT_KV.delete?.(selectionKvKey(slug)).catch(() => {}),
+    kvPutJson(env, ownerGalleriesKvKey(normalizedOwner), nextSlugs),
+  ]);
+}
+
+async function listOwnerGalleries(
+  env: WorkerEnv,
+  store: StoreState,
+  ownerEmail: string
+): Promise<WorkerGallery[]> {
+  const normalized = ownerEmail.trim().toLowerCase();
+  const slugSet = new Set<string>();
+  for (const g of Object.values(store.galleries)) {
+    if (g.ownerEmail.toLowerCase() === normalized) {
+      slugSet.add(g.slug);
+    }
+  }
+  if (env.AXIOZENT_KV) {
+    const indexed = (await kvGetJson<string[]>(env, ownerGalleriesKvKey(normalized))) || [];
+    for (const s of indexed) slugSet.add(s);
+  }
+  const loaded = await Promise.all(
+    Array.from(slugSet).map((slug) => loadGallery(env, store, slug))
+  );
+  return loaded.filter(
+    (g): g is WorkerGallery => Boolean(g) && g!.ownerEmail.toLowerCase() === normalized
+  );
+}
+
+async function listAllGalleriesForAdmin(
+  env: WorkerEnv,
+  store: StoreState
+): Promise<WorkerGallery[]> {
+  const slugSet = new Set<string>(Object.keys(store.galleries));
+  if (env.AXIOZENT_KV) {
+    const owners = Object.keys(store.allowlist);
+    const ownerIndexes = await Promise.all(
+      owners.map((email) => kvGetJson<string[]>(env, ownerGalleriesKvKey(email)))
+    );
+    for (const list of ownerIndexes) {
+      if (Array.isArray(list)) {
+        for (const s of list) slugSet.add(s);
+      }
+    }
+  }
+  const loaded = await Promise.all(
+    Array.from(slugSet).map((slug) => loadGallery(env, store, slug))
+  );
+  return loaded.filter((g): g is WorkerGallery => Boolean(g));
+}
+
+async function loadOwnerNotifications(
+  env: WorkerEnv,
+  store: StoreState,
+  ownerEmail: string
+): Promise<SubmissionNotification[]> {
+  const normalized = ownerEmail.trim().toLowerCase();
+  const isolated = (await kvGetJson<SubmissionNotification[]>(
+    env,
+    ownerNotificationsKvKey(normalized)
+  )) || [];
+  const legacy = (store.notifications || []).filter(
+    (n) => n.ownerEmail && n.ownerEmail.toLowerCase() === normalized
+  );
+  const byId = new Map<string, SubmissionNotification>();
+  for (const item of [...isolated, ...legacy]) {
+    if (!byId.has(item.id)) byId.set(item.id, item);
+  }
+  return Array.from(byId.values()).sort((a, b) =>
+    b.submittedAt.localeCompare(a.submittedAt)
+  );
+}
+
+async function saveOwnerNotifications(
+  env: WorkerEnv,
+  store: StoreState,
+  ownerEmail: string,
+  notifications: SubmissionNotification[]
+): Promise<void> {
+  const normalized = ownerEmail.trim().toLowerCase();
+  if (!env.AXIOZENT_KV || !normalized) {
+    const others = (store.notifications || []).filter(
+      (n) => n.ownerEmail.toLowerCase() !== normalized
+    );
+    store.notifications = [...notifications, ...others].slice(0, 200);
+    await saveStore(env, store);
+    return;
+  }
+  await kvPutJson(env, ownerNotificationsKvKey(normalized), notifications.slice(0, 100));
+}
+
+async function loadGallerySelections(
+  env: WorkerEnv,
+  store: StoreState,
+  slug: string
+): Promise<WorkerSelection[]> {
+  if (env.AXIOZENT_KV) {
+    const parsed = await kvGetJson<unknown>(env, selectionKvKey(slug));
+    if (Array.isArray(parsed)) {
+      return parsed as WorkerSelection[];
+    }
+  }
+  return store.selections[slug] || [];
+}
+
+async function saveGallerySelections(
+  env: WorkerEnv,
+  store: StoreState,
+  slug: string,
+  selections: WorkerSelection[]
+): Promise<void> {
+  store.selections[slug] = selections;
+  if (env.AXIOZENT_KV) {
+    await kvPutJson(env, selectionKvKey(slug), selections);
   }
 }
 
@@ -359,7 +582,7 @@ async function fetchPublicDriveFolderHtml(folderId: string) {
     previewUrl: string;
   }> = [];
   let match: RegExpExecArray | null;
-  while ((match = entryRegex.exec(html)) !== null && files.length < 500) {
+  while ((match = entryRegex.exec(html)) !== null && files.length < 2000) {
     const id = match[1];
     const name = decodeHtmlEntities(match[2].trim());
     if (/\.(jpe?g|png|webp|gif|heic|bmp)$/i.test(name)) {
@@ -375,9 +598,9 @@ async function fetchPublicDriveFolderHtml(folderId: string) {
   return files;
 }
 
-function computeGalleryCounts(galleries: Record<string, WorkerGallery>): Record<string, number> {
+function computeGalleryCounts(galleries: WorkerGallery[]): Record<string, number> {
   const counts: Record<string, number> = {};
-  for (const g of Object.values(galleries)) {
+  for (const g of galleries) {
     const owner = g.ownerEmail.toLowerCase();
     counts[owner] = (counts[owner] || 0) + 1;
   }
@@ -511,7 +734,7 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
             });
           }
           pageToken = data.nextPageToken;
-        } while (pageToken && files.length < 500);
+        } while (pageToken && files.length < 2000);
 
         return jsonResponse({ source: 'google-drive', folderId, files });
       } catch {
@@ -542,6 +765,55 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
     });
   }
 
+  if (path === '/api/drive-image' && method === 'GET') {
+    const store = await loadStore(env);
+    const auth = await authenticateRequest(request, env, store);
+    if (!auth) return jsonResponse({ error: 'Authentication required.' }, 401);
+
+    const fileId = url.searchParams.get('fileId');
+    if (typeof fileId !== 'string' || !/^[a-zA-Z0-9_-]{10,128}$/.test(fileId)) {
+      return jsonResponse({ error: 'Invalid Google Drive file ID.' }, 400);
+    }
+
+    const apiKey = env.GOOGLE_DRIVE_API_KEY?.trim();
+    const candidates: string[] = [];
+    if (apiKey) {
+      candidates.push(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&key=${encodeURIComponent(apiKey)}`
+      );
+    }
+    candidates.push(
+      `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`,
+      `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w2400`
+    );
+
+    for (const targetUrl of candidates) {
+      try {
+        const upstream = await fetch(targetUrl, {
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+          redirect: 'follow',
+        });
+        if (!upstream.ok) continue;
+        const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+        if (!ct.startsWith('image/')) continue;
+        const buf = await upstream.arrayBuffer();
+        if (buf.byteLength === 0 || buf.byteLength > 35 * 1024 * 1024) continue;
+        return new Response(buf, {
+          status: 200,
+          headers: {
+            'Content-Type': ct.split(';')[0],
+            'Cache-Control': 'private, max-age=300',
+            'X-Content-Type-Options': 'nosniff',
+          },
+        });
+      } catch {
+        // try next source
+      }
+    }
+
+    return jsonResponse({ error: 'Unable to fetch image bytes from Google Drive.' }, 404);
+  }
+
   if (path === '/api/admin/allowlist' || path.startsWith('/api/admin/allowlist/')) {
     const store = await loadStore(env);
     const auth = await authenticateRequest(request, env, store);
@@ -553,9 +825,10 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
         if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
         return b.createdAt.localeCompare(a.createdAt);
       });
+      const allGalleries = await listAllGalleriesForAdmin(env, store);
       return jsonResponse({
         allowlist,
-        galleryCounts: computeGalleryCounts(store.galleries),
+        galleryCounts: computeGalleryCounts(allGalleries),
       });
     }
 
@@ -638,14 +911,21 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
     const auth = await authenticateRequest(request, env, store);
     if (!auth) return jsonResponse({ error: 'Authentication required.' }, 401);
 
-    const list = Object.values(store.galleries)
-      .filter((g) => auth.isAdmin || g.ownerEmail.toLowerCase() === auth.email)
-      .map((g) => ({
-        ...g,
-        hasPasscode: Boolean(g.passcodeHash),
-        selectionCount: (store.selections[g.slug] || []).length,
-      }))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const owned = (
+      auth.isAdmin
+        ? await listAllGalleriesForAdmin(env, store)
+        : await listOwnerGalleries(env, store, auth.email)
+    ).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const list = await Promise.all(
+      owned.map(async (g) => {
+        const sels = await loadGallerySelections(env, store, g.slug);
+        return {
+          ...toPublicGallery(g),
+          selectionCount: sels.length,
+        };
+      })
+    );
 
     return jsonResponse({ galleries: list });
   }
@@ -668,7 +948,7 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       return jsonResponse({ error: 'Invalid gallery payload.' }, 400);
     }
 
-    const existing = store.galleries[body.slug];
+    const existing = await loadGallery(env, store, body.slug);
     if (existing && !auth.isAdmin && existing.ownerEmail.toLowerCase() !== auth.email) {
       return jsonResponse({ error: 'Forbidden.' }, 403);
     }
@@ -680,10 +960,12 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       nextPasscodeHash = body.passcodeHash;
     }
 
+    const requestedOwner =
+      auth.isAdmin && isValidEmail(body.ownerEmail) ? body.ownerEmail.trim().toLowerCase() : '';
     const gallery: WorkerGallery = {
       id: existing?.id || (typeof body.id === 'string' ? body.id.slice(0, 64) : `gal_${Date.now()}`),
       slug: body.slug,
-      ownerEmail: existing ? existing.ownerEmail : auth.email,
+      ownerEmail: existing ? existing.ownerEmail : requestedOwner || auth.email,
       studioName: body.studioName.trim().slice(0, 120),
       clientName: body.clientName.trim().slice(0, 160),
       driveFolderId: body.driveFolderId,
@@ -704,11 +986,7 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       passcodeHash: nextPasscodeHash,
     };
 
-    store.galleries[gallery.slug] = gallery;
-    if (!store.selections[gallery.slug]) {
-      store.selections[gallery.slug] = [];
-    }
-    await saveStore(env, store);
+    await saveGalleryIsolated(env, store, gallery);
     return jsonResponse({ ok: true, gallery: toPublicGallery(gallery) });
   }
 
@@ -720,7 +998,7 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
         return jsonResponse({ error: 'Invalid gallery slug.' }, 400);
       }
       const store = await loadStore(env);
-      const gallery = store.galleries[slug];
+      const gallery = await loadGallery(env, store, slug);
       if (!gallery) {
         return jsonResponse({ error: 'Gallery not found.' }, 404);
       }
@@ -743,24 +1021,23 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
     const store = await loadStore(env);
 
     if (method === 'GET') {
-      const gallery = store.galleries[slug];
+      const gallery = await loadGallery(env, store, slug);
       if (!gallery) return jsonResponse({ error: 'Gallery not found.' }, 404);
+      const selections = await loadGallerySelections(env, store, slug);
       return jsonResponse({
         gallery: toPublicGallery(gallery),
-        selections: store.selections[slug] || [],
+        selections,
       });
     }
 
     if (method === 'DELETE') {
       const auth = await authenticateRequest(request, env, store);
       if (!auth) return jsonResponse({ error: 'Authentication required.' }, 401);
-      const existing = store.galleries[slug];
+      const existing = await loadGallery(env, store, slug);
       if (existing && !auth.isAdmin && existing.ownerEmail.toLowerCase() !== auth.email) {
         return jsonResponse({ error: 'Forbidden.' }, 403);
       }
-      delete store.galleries[slug];
-      delete store.selections[slug];
-      await saveStore(env, store);
+      await deleteGalleryIsolated(env, store, slug, existing?.ownerEmail || auth.email);
       return jsonResponse({ ok: true });
     }
   }
@@ -769,10 +1046,14 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
     const slug = url.searchParams.get('slug');
     if (!isValidSlug(slug)) return jsonResponse({ error: 'Invalid gallery slug.' }, 400);
     const store = await loadStore(env);
+    const [selections, gallery] = await Promise.all([
+      loadGallerySelections(env, store, slug),
+      loadGallery(env, store, slug),
+    ]);
     return jsonResponse({
       slug,
-      selections: store.selections[slug] || [],
-      submittedAt: store.galleries[slug]?.submittedAt || null,
+      selections,
+      submittedAt: gallery?.submittedAt || null,
     });
   }
 
@@ -781,6 +1062,8 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       slug?: unknown;
       selections?: unknown;
       submitted?: unknown;
+      studioName?: unknown;
+      clientName?: unknown;
     } | null;
 
     if (!body || !isValidSlug(body.slug) || !Array.isArray(body.selections)) {
@@ -811,17 +1094,156 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
     }
 
     const store = await loadStore(env);
-    store.selections[body.slug] = sanitized;
-    if (body.submitted === true && store.galleries[body.slug]) {
-      store.galleries[body.slug].submittedAt = new Date().toISOString();
+    await saveGallerySelections(env, store, body.slug, sanitized);
+    const now = new Date().toISOString();
+    const gal = await loadGallery(env, store, body.slug);
+
+    if (body.submitted === true) {
+      if (gal) {
+        gal.submittedAt = now;
+        await saveGalleryIsolated(env, store, gal);
+      }
+      const ownerEmail = (gal?.ownerEmail || '').trim().toLowerCase();
+      const notification: SubmissionNotification = {
+        id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        gallerySlug: body.slug,
+        ownerEmail,
+        studioName:
+          gal?.studioName ||
+          (typeof body.studioName === 'string' ? body.studioName.trim().slice(0, 120) : 'Studio'),
+        clientName:
+          gal?.clientName ||
+          (typeof body.clientName === 'string' ? body.clientName.trim().slice(0, 160) : body.slug),
+        selectedCount: sanitized.length,
+        submittedAt: now,
+        read: false,
+        selections: sanitized,
+      };
+      if (ownerEmail) {
+        const existingNotifs = await loadOwnerNotifications(env, store, ownerEmail);
+        const updatedNotifs = [
+          notification,
+          ...existingNotifs.filter((n) => n.id !== notification.id),
+        ].slice(0, 100);
+        await saveOwnerNotifications(env, store, ownerEmail, updatedNotifs);
+      } else {
+        store.notifications = [
+          notification,
+          ...(store.notifications || []).filter((n) => n.id !== notification.id),
+        ].slice(0, 200);
+        await saveStore(env, store);
+      }
+    } else if (!env.AXIOZENT_KV) {
+      await saveStore(env, store);
     }
-    await saveStore(env, store);
 
     return jsonResponse({
       ok: true,
       count: sanitized.length,
-      submittedAt: store.galleries[body.slug]?.submittedAt || null,
+      submittedAt: gal?.submittedAt || (body.submitted === true ? now : null),
     });
+  }
+
+  if (path === '/api/notifications' && method === 'GET') {
+    const store = await loadStore(env);
+    const auth = await authenticateRequest(request, env, store);
+    if (!auth) return jsonResponse({ error: 'Authentication required.' }, 401);
+
+    const rawSlugs = (url.searchParams.get('slugs') || '').split(',');
+    const ownedSlugs = new Set(rawSlugs.map((s) => s.trim()).filter((s) => isValidSlug(s)));
+
+    let visible: SubmissionNotification[] = [];
+    if (auth.isAdmin) {
+      const owners = new Set<string>(Object.keys(store.allowlist));
+      const allLists = await Promise.all(
+        Array.from(owners).map((email) => loadOwnerNotifications(env, store, email))
+      );
+      const byId = new Map<string, SubmissionNotification>();
+      for (const n of [...allLists.flat(), ...(store.notifications || [])]) {
+        if (!byId.has(n.id)) byId.set(n.id, n);
+      }
+      visible = Array.from(byId.values()).sort((a, b) =>
+        b.submittedAt.localeCompare(a.submittedAt)
+      );
+    } else {
+      const ownerNotifs = await loadOwnerNotifications(env, store, auth.email);
+      const unownedFallback = (store.notifications || []).filter(
+        (n) => !n.ownerEmail && ownedSlugs.has(n.gallerySlug)
+      );
+      const filteredUnowned: SubmissionNotification[] = [];
+      for (const n of unownedFallback) {
+        const gal = await loadGallery(env, store, n.gallerySlug);
+        if (!gal || gal.ownerEmail.toLowerCase() === auth.email) {
+          filteredUnowned.push(n);
+        }
+      }
+      const byId = new Map<string, SubmissionNotification>();
+      for (const n of [...ownerNotifs, ...filteredUnowned]) {
+        if (!byId.has(n.id)) byId.set(n.id, n);
+      }
+      visible = Array.from(byId.values()).sort((a, b) =>
+        b.submittedAt.localeCompare(a.submittedAt)
+      );
+    }
+    const unreadCount = visible.filter((n) => !n.read).length;
+    return jsonResponse({ notifications: visible, unreadCount });
+  }
+
+  if (path === '/api/notifications/read' && method === 'POST') {
+    const store = await loadStore(env);
+    const auth = await authenticateRequest(request, env, store);
+    if (!auth) return jsonResponse({ error: 'Authentication required.' }, 401);
+
+    const body = (await request.json().catch(() => null)) as {
+      id?: unknown;
+      all?: unknown;
+      slugs?: unknown;
+    } | null;
+    const rawSlugs = Array.isArray(body?.slugs) ? body.slugs : [];
+    const ownedSlugs = new Set(
+      rawSlugs.filter((s): s is string => typeof s === 'string' && isValidSlug(s))
+    );
+
+    const targetOwners = auth.isAdmin ? Object.keys(store.allowlist) : [auth.email];
+    let totalUnread = 0;
+
+    for (const owner of targetOwners) {
+      const ownerNotifs = await loadOwnerNotifications(env, store, owner);
+      let changed = false;
+      for (const n of ownerNotifs) {
+        if (body?.all === true || (typeof body?.id === 'string' && n.id === body.id)) {
+          if (!n.read) {
+            n.read = true;
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        await saveOwnerNotifications(env, store, owner, ownerNotifs);
+      }
+      totalUnread += ownerNotifs.filter((n) => !n.read).length;
+    }
+
+    let legacyChanged = false;
+    for (const n of store.notifications || []) {
+      const canAccess =
+        auth.isAdmin ||
+        (n.ownerEmail
+          ? n.ownerEmail.toLowerCase() === auth.email
+          : ownedSlugs.has(n.gallerySlug));
+      if (!canAccess) continue;
+      if (body?.all === true || (typeof body?.id === 'string' && n.id === body.id)) {
+        if (!n.read) {
+          n.read = true;
+          legacyChanged = true;
+        }
+      }
+    }
+    if (legacyChanged) {
+      await saveStore(env, store);
+    }
+
+    return jsonResponse({ ok: true, unreadCount: totalUnread });
   }
 
   return jsonResponse({ error: 'API route not found.' }, 404);
