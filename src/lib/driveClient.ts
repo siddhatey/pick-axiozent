@@ -202,6 +202,7 @@ export function encodeGalleryShareParam(gallery: GalleryRecord): string {
     f: gallery.driveFolderId,
     t: gallery.targetCount,
     w: gallery.whatsappNumber || '',
+    h: gallery.passcodeHash || '',
   };
   const json = JSON.stringify(compact);
   const bytes = new TextEncoder().encode(json);
@@ -230,8 +231,11 @@ export function decodeGalleryShareParam(
       f?: string;
       t?: number | null;
       w?: string;
+      h?: string;
     };
     if (!parsed.s || !parsed.c || !parsed.f) return null;
+    const passcodeHash =
+      typeof parsed.h === 'string' && /^[a-f0-9]{64}$/.test(parsed.h) ? parsed.h : '';
     return {
       id: `shared_${slug}`,
       slug,
@@ -247,6 +251,8 @@ export function decodeGalleryShareParam(
       createdAt: new Date().toISOString(),
       submittedAt: null,
       whatsappNumber: typeof parsed.w === 'string' ? parsed.w.slice(0, 20) : '',
+      passcodeHash,
+      hasPasscode: Boolean(passcodeHash),
     };
   } catch {
     return null;

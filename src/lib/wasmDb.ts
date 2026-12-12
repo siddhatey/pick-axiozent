@@ -35,6 +35,8 @@ export interface GalleryRecord {
   createdAt: string;
   submittedAt: string | null;
   whatsappNumber: string;
+  passcodeHash?: string;
+  hasPasscode?: boolean;
   selectionCount?: number;
 }
 
@@ -122,7 +124,8 @@ function createSchema(db: Database) {
       target_count INTEGER,
       created_at TEXT NOT NULL,
       submitted_at TEXT,
-      whatsapp_number TEXT NOT NULL DEFAULT ''
+      whatsapp_number TEXT NOT NULL DEFAULT '',
+      passcode_hash TEXT NOT NULL DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS selections (
@@ -134,6 +137,12 @@ function createSchema(db: Database) {
       UNIQUE(gallery_slug, drive_file_id)
     );
   `);
+
+  try {
+    db.run(`ALTER TABLE galleries ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''`);
+  } catch {
+    // Column already exists
+  }
 }
 
 function seedDefaults(db: Database, superAdminEmail: string) {
@@ -427,6 +436,7 @@ export async function listGalleries(ownerEmail?: string): Promise<GalleryRecord[
       created_at: string;
       submitted_at: string | null;
       whatsapp_number: string;
+      passcode_hash: string;
       selection_count: number;
     };
     rows.push({
@@ -441,6 +451,8 @@ export async function listGalleries(ownerEmail?: string): Promise<GalleryRecord[
       createdAt: r.created_at,
       submittedAt: r.submitted_at,
       whatsappNumber: r.whatsapp_number || '',
+      passcodeHash: r.passcode_hash || '',
+      hasPasscode: Boolean(r.passcode_hash),
       selectionCount: Number(r.selection_count || 0),
     });
   }
@@ -468,6 +480,7 @@ export async function getGalleryBySlug(slug: string): Promise<GalleryRecord | nu
     created_at: string;
     submitted_at: string | null;
     whatsapp_number: string;
+    passcode_hash: string;
   };
   stmt.free();
   return {
@@ -482,6 +495,8 @@ export async function getGalleryBySlug(slug: string): Promise<GalleryRecord | nu
     createdAt: r.created_at,
     submittedAt: r.submitted_at,
     whatsappNumber: r.whatsapp_number || '',
+    passcodeHash: r.passcode_hash || '',
+    hasPasscode: Boolean(r.passcode_hash),
   };
 }
 
@@ -490,8 +505,8 @@ export async function saveGallery(gallery: GalleryRecord): Promise<void> {
   db.run(
     `INSERT INTO galleries (
       id, slug, owner_email, studio_name, client_name,
-      drive_folder_id, drive_folder_url, target_count, created_at, submitted_at, whatsapp_number
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      drive_folder_id, drive_folder_url, target_count, created_at, submitted_at, whatsapp_number, passcode_hash
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(slug) DO UPDATE SET
       studio_name = excluded.studio_name,
       client_name = excluded.client_name,
@@ -499,7 +514,8 @@ export async function saveGallery(gallery: GalleryRecord): Promise<void> {
       drive_folder_url = excluded.drive_folder_url,
       target_count = excluded.target_count,
       submitted_at = COALESCE(excluded.submitted_at, galleries.submitted_at),
-      whatsapp_number = excluded.whatsapp_number`,
+      whatsapp_number = excluded.whatsapp_number,
+      passcode_hash = excluded.passcode_hash`,
     [
       gallery.id,
       gallery.slug,
@@ -512,6 +528,7 @@ export async function saveGallery(gallery: GalleryRecord): Promise<void> {
       gallery.createdAt,
       gallery.submittedAt,
       gallery.whatsappNumber || '',
+      gallery.passcodeHash || '',
     ]
   );
   await persistDb(db);

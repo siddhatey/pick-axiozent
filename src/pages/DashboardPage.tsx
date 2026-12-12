@@ -8,6 +8,7 @@ import {
   ExternalLink,
   FileText,
   FolderOpen,
+  Lock,
   LogOut,
   Mail,
   MessageCircle,
@@ -55,6 +56,7 @@ import {
   getInMemorySession,
   setInMemorySession,
 } from '../lib/authMemory';
+import { hashGalleryPasscode } from '../lib/passcode';
 import { AdminPanel } from '../components/AdminPanel';
 
 type DashboardTab = 'galleries' | 'backup' | 'admin';
@@ -81,6 +83,7 @@ export function DashboardPage() {
   const [clientName, setClientName] = useState('');
   const [driveUrl, setDriveUrl] = useState('');
   const [targetCount, setTargetCount] = useState('');
+  const [clientPasscode, setClientPasscode] = useState('');
   const [testLoading, setTestLoading] = useState(false);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
@@ -100,6 +103,8 @@ export function DashboardPage() {
   const [confirmDeleteSlug, setConfirmDeleteSlug] = useState<string | null>(null);
   const [syncingSlug, setSyncingSlug] = useState<string | null>(null);
   const [editingGallery, setEditingGallery] = useState<GalleryRecord | null>(null);
+  const [editPasscode, setEditPasscode] = useState('');
+  const [editClearPasscode, setEditClearPasscode] = useState(false);
   const [editSaving, setEditSaving] = useState(false);
 
   // Admin state
@@ -135,8 +140,10 @@ export function DashboardPage() {
     const serverGalRes = await safeFetchJson<{ galleries?: GalleryRecord[] }>('/api/galleries', {
       headers: { ...getAuthHeaders() },
     });
+    const serverSlugs = new Set<string>();
     if (serverGalRes.isJsonApi && serverGalRes.ok && serverGalRes.data?.galleries) {
       for (const g of serverGalRes.data.galleries) {
+        serverSlugs.add(g.slug);
         await saveGallery({
           ...g,
           whatsappNumber: g.whatsappNumber || '',
@@ -151,6 +158,17 @@ export function DashboardPage() {
     }
 
     const list = await listGalleries(isAdmin ? undefined : email);
+    if (serverGalRes.isJsonApi && serverGalRes.ok) {
+      for (const localGal of list) {
+        if (!serverSlugs.has(localGal.slug) && localGal.slug !== 'demo-editorial-wedding') {
+          await fetch('/api/galleries', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+            body: JSON.stringify(localGal),
+          }).catch(() => {});
+        }
+      }
+    }
     setGalleries(list);
 
     if (isAdmin) {
@@ -256,6 +274,12 @@ export function DashboardPage() {
   );
 
   useEffect(() => {
+    safeFetchJson<{ superAdminEmail?: string }>('/api/config').then((cfg) => {
+      if (cfg.isJsonApi && cfg.ok && cfg.data?.superAdminEmail) {
+        setSuperAdminEmail(cfg.data.superAdminEmail);
+      }
+    });
+
     if (signedInEmail) {
       verifyEmail(signedInEmail);
     } else {
@@ -344,6 +368,9 @@ export function DashboardPage() {
 
       const slug = slugify(cleanClient);
       const now = new Date().toISOString();
+      const passcodeHash = clientPasscode.trim()
+        ? await hashGalleryPasscode(slug, clientPasscode)
+        : '';
       const gallery: GalleryRecord = {
         id: `gal_${Date.now()}`,
         slug,
@@ -357,6 +384,8 @@ export function DashboardPage() {
         createdAt: now,
         submittedAt: null,
         whatsappNumber: whatsappNumber.trim(),
+        passcodeHash,
+        hasPasscode: Boolean(passcodeHash),
       };
 
       await saveStudioProfile(accessState.checkedEmail, cleanStudio, whatsappNumber.trim());
@@ -371,6 +400,7 @@ export function DashboardPage() {
       setClientName('');
       setDriveUrl('');
       setTargetCount('');
+      setClientPasscode('');
       setTestResult(null);
 
       await loadWorkspaceData(accessState.checkedEmail, accessState.isAdmin);
@@ -387,30 +417,45 @@ export function DashboardPage() {
 
     setEditSaving(true);
     try {
+      let nextPasscodeHash = editingGallery.passcodeHash || '';
+      if (editClearPasscode) {
+        nextPasscodeHash = '';
+      } else if (editPasscode.trim()) {
+        nextPasscodeHash = await hashGalleryPasscode(editingGallery.slug, editPasscode);
+      }
+
       const updated: GalleryRecord = {
         ...editingGallery,
         driveFolderId: folderId,
         studioName: editingGallery.studioName.trim(),
         clientName: editingGallery.clientName.trim(),
+        passcodeHash: nextPasscodeHash,
+        hasPasscode: Boolean(nextPasscodeHash),
       };
       await saveGallery(updated);
       await fetch('/api/galleries', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-        body: JSON.stringify(updated),
+        body: JSON.stringify({
+          ...updated,
+          clearPasscode: editClearPasscode,
+        }),
       }).catch(() => {});
 
       setEditingGallery(null);
+      setEditPasscode('');
+      setEditClearPasscode(false);
       await loadWorkspaceData(accessState.checkedEmail, accessState.isAdmin);
     } finally {
       setEditSaving(false);
     }
   };
 
+  const buildSharePath = (gal: GalleryRecord) =>
+    `/g/${gal.slug}?d=${encodeGalleryShareParam(gal)}`;
+
   const handleCopyLink = async (gal: GalleryRecord) => {
-    const shareUrl = backendApiActive
-      ? `${window.location.origin}/g/${gal.slug}`
-      : `${window.location.origin}/g/${gal.slug}?d=${encodeGalleryShareParam(gal)}`;
+    const shareUrl = `${window.location.origin}${buildSharePath(gal)}`;
     try {
       await navigator.clipboard.writeText(shareUrl);
     } catch {
@@ -966,6 +1011,28 @@ export function DashboardPage() {
                       />
                     </div>
                   </div>
+
+                  <div>
+                    <label
+                      htmlFor="client-gallery-passcode"
+                      className="block text-xs font-medium text-[#101E35] dark:text-white"
+                    >
+                      Client Gallery Password (Optional)
+                    </label>
+                    <input
+                      id="client-gallery-passcode"
+                      type="text"
+                      autoComplete="off"
+                      maxLength={128}
+                      value={clientPasscode}
+                      onChange={(e) => setClientPasscode(e.target.value)}
+                      placeholder="Leave blank for open access"
+                      className="mt-1.5 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3.5 py-2.5 text-sm text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                    />
+                    <p className="mt-1 text-[11px] text-[#64748B] dark:text-[#A9BCD1]">
+                      Require clients to enter this passcode before viewing or selecting photos.
+                    </p>
+                  </div>
                 </div>
 
                 {createError && (
@@ -1052,6 +1119,15 @@ export function DashboardPage() {
                               <span>{gal.studioName}</span>
                               <span aria-hidden="true">·</span>
                               <span className="font-mono">/g/{gal.slug}</span>
+                              {(gal.hasPasscode || gal.passcodeHash) && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="inline-flex items-center gap-1 font-medium text-[#24517D] dark:text-[#00C8F0]">
+                                    <Lock className="h-3 w-3" />
+                                    <span>Password Protected</span>
+                                  </span>
+                                </>
+                              )}
                               {gal.submittedAt && (
                                 <>
                                   <span aria-hidden="true">·</span>
@@ -1129,7 +1205,7 @@ export function DashboardPage() {
                           </button>
 
                           <Link
-                            to={`/g/${gal.slug}`}
+                            to={buildSharePath(gal)}
                             className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] px-2.5 py-1.5 text-xs font-medium text-[#24517D] whitespace-nowrap transition-colors hover:bg-[#EAF4FA] dark:border-[#263B55] dark:text-[#00C8F0] dark:hover:bg-[#0B1425]"
                           >
                             <ExternalLink className="h-3.5 w-3.5" />
@@ -1140,7 +1216,11 @@ export function DashboardPage() {
                             <button
                               type="button"
                               aria-label={`Edit ${gal.clientName}`}
-                              onClick={() => setEditingGallery({ ...gal })}
+                              onClick={() => {
+                                setEditingGallery({ ...gal });
+                                setEditPasscode('');
+                                setEditClearPasscode(false);
+                              }}
                               className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center rounded-[10px] border border-[#DCE6F0] text-[#64748B] transition-colors hover:text-[#101E35] dark:border-[#263B55] dark:text-[#A9BCD1] dark:hover:text-white"
                             >
                               <Pencil className="h-3.5 w-3.5" />
@@ -1289,6 +1369,52 @@ export function DashboardPage() {
                     className="mt-1 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-2 font-mono text-sm text-[#101E35] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
                   />
                 </div>
+              </div>
+
+              <div className="border-t border-[#DCE6F0] pt-3 dark:border-[#263B55]">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-[#101E35] dark:text-white">
+                    Client Gallery Password
+                  </label>
+                  {(editingGallery.hasPasscode || editingGallery.passcodeHash) && !editClearPasscode && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditClearPasscode(true);
+                        setEditPasscode('');
+                      }}
+                      className="text-[11px] font-medium text-[#E5484D] hover:underline"
+                    >
+                      Remove Password
+                    </button>
+                  )}
+                </div>
+                {editClearPasscode ? (
+                  <div className="mt-1.5 flex items-center justify-between rounded-[10px] border border-[#E5484D]/30 bg-[#E5484D]/10 px-3 py-2 text-xs text-[#E5484D]">
+                    <span>Password will be removed when saved.</span>
+                    <button
+                      type="button"
+                      onClick={() => setEditClearPasscode(false)}
+                      className="font-semibold underline"
+                    >
+                      Keep
+                    </button>
+                  </div>
+                ) : (
+                  <input
+                    type="text"
+                    autoComplete="off"
+                    maxLength={128}
+                    value={editPasscode}
+                    onChange={(e) => setEditPasscode(e.target.value)}
+                    placeholder={
+                      editingGallery.hasPasscode || editingGallery.passcodeHash
+                        ? 'Enter new password to replace existing'
+                        : 'Set optional client password'
+                    }
+                    className="mt-1 w-full rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-2 text-sm text-[#101E35] dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                  />
+                )}
               </div>
             </div>
 

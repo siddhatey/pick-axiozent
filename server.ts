@@ -36,6 +36,7 @@ interface ServerGallery {
   createdAt: string;
   submittedAt: string | null;
   whatsappNumber?: string;
+  passcodeHash?: string;
 }
 
 interface ServerSelection {
@@ -194,6 +195,32 @@ function isValidEmailAddress(value: unknown): value is string {
   return typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim()) && value.length <= 160;
 }
 
+function isValidSha256Hex(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+
+function hashServerPasscode(slug: string, passcode: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`axz-pick-v1:${slug}:${passcode.trim()}`, 'utf8')
+    .digest('hex');
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (!isValidSha256Hex(a) || !isValidSha256Hex(b)) return false;
+  const bufA = Buffer.from(a, 'hex');
+  const bufB = Buffer.from(b, 'hex');
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+function toPublicGallery(gallery: ServerGallery) {
+  const { passcodeHash, ...rest } = gallery;
+  return {
+    ...rest,
+    hasPasscode: Boolean(passcodeHash),
+  };
+}
+
 function signToken(payload: SessionPayload): string {
   const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
@@ -292,6 +319,7 @@ async function startServer() {
     res.json({
       superAdminEmail: SUPER_ADMIN_EMAIL,
       driveApiConfigured: Boolean(process.env.GOOGLE_DRIVE_API_KEY),
+      persistentStorage: true,
     });
   });
 
@@ -597,6 +625,7 @@ async function startServer() {
       .filter((g) => req.auth?.isAdmin || g.ownerEmail.toLowerCase() === req.auth?.email)
       .map((g) => ({
         ...g,
+        hasPasscode: Boolean(g.passcodeHash),
         selectionCount: (store.selections[g.slug] || []).length,
       }))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -604,7 +633,7 @@ async function startServer() {
     res.json({ galleries: list });
   });
 
-  // Public client gallery lookup by slug
+  // Public client gallery lookup by slug (never exposes passcodeHash)
   app.get('/api/galleries/:slug', (req, res) => {
     const { slug } = req.params;
     if (!isValidSlug(slug)) {
@@ -618,14 +647,40 @@ async function startServer() {
       return;
     }
     res.json({
-      gallery,
+      gallery: toPublicGallery(gallery),
       selections: store.selections[slug] || [],
     });
   });
 
+  // Verify optional client gallery passcode
+  app.post('/api/galleries/:slug/verify-passcode', (req, res) => {
+    const { slug } = req.params;
+    if (!isValidSlug(slug)) {
+      res.status(400).json({ error: 'Invalid gallery slug.' });
+      return;
+    }
+    const store = ensureStore();
+    const gallery = store.galleries[slug];
+    if (!gallery) {
+      res.status(404).json({ error: 'Gallery not found.' });
+      return;
+    }
+    if (!gallery.passcodeHash) {
+      res.json({ valid: true });
+      return;
+    }
+    const passcodeRaw = (req.body as { passcode?: unknown })?.passcode;
+    if (typeof passcodeRaw !== 'string' || !passcodeRaw.trim() || passcodeRaw.length > 128) {
+      res.json({ valid: false });
+      return;
+    }
+    const candidateHash = hashServerPasscode(slug, passcodeRaw);
+    res.json({ valid: timingSafeHexEqual(candidateHash, gallery.passcodeHash) });
+  });
+
   // Create or update a gallery (authenticated studio owner or Super Admin)
   app.post('/api/galleries', requireAuth, (req: AuthedRequest, res: Response) => {
-    const body = req.body as Partial<ServerGallery>;
+    const body = req.body as Partial<ServerGallery> & { clearPasscode?: unknown };
     if (
       !body ||
       !isValidSlug(body.slug) ||
@@ -648,6 +703,13 @@ async function startServer() {
       ? existing.ownerEmail
       : (req.auth?.email || '').toLowerCase();
 
+    let nextPasscodeHash = existing?.passcodeHash || '';
+    if (body.clearPasscode === true || body.passcodeHash === '') {
+      nextPasscodeHash = '';
+    } else if (isValidSha256Hex(body.passcodeHash)) {
+      nextPasscodeHash = body.passcodeHash;
+    }
+
     const gallery: ServerGallery = {
       id: existing?.id || (typeof body.id === 'string' ? body.id.slice(0, 64) : `gal_${Date.now()}`),
       slug: body.slug,
@@ -669,6 +731,7 @@ async function startServer() {
         typeof body.whatsappNumber === 'string'
           ? body.whatsappNumber.replace(/[^0-9+]/g, '').slice(0, 20)
           : '',
+      passcodeHash: nextPasscodeHash,
     };
 
     store.galleries[gallery.slug] = gallery;
@@ -677,7 +740,7 @@ async function startServer() {
     }
     saveStore(store);
 
-    res.json({ ok: true, gallery });
+    res.json({ ok: true, gallery: toPublicGallery(gallery) });
   });
 
   app.delete('/api/galleries/:slug', requireAuth, (req: AuthedRequest, res: Response) => {

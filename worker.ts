@@ -35,6 +35,7 @@ interface WorkerGallery {
   createdAt: string;
   submittedAt: string | null;
   whatsappNumber?: string;
+  passcodeHash?: string;
 }
 
 interface WorkerSelection {
@@ -298,6 +299,33 @@ function isValidEmail(value: unknown): value is string {
   return typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim()) && value.length <= 160;
 }
 
+function isValidSha256Hex(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+
+async function hashWorkerPasscode(slug: string, passcode: string): Promise<string> {
+  const input = new TextEncoder().encode(`axz-pick-v1:${slug}:${passcode.trim()}`);
+  const digest = await crypto.subtle.digest('SHA-256', input);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function constantTimeStringEqual(a: string, b: string): boolean {
+  if (!isValidSha256Hex(a) || !isValidSha256Hex(b) || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function toPublicGallery(gallery: WorkerGallery) {
+  const { passcodeHash, ...rest } = gallery;
+  return {
+    ...rest,
+    hasPasscode: Boolean(passcodeHash),
+  };
+}
+
 function upgradeDriveThumb(url: string | undefined, fileId: string, size: number): string {
   if (url && /^https:\/\/[a-zA-Z0-9.-]+\.googleusercontent\.com\//.test(url)) {
     return url.replace(/=s\d+(-[a-zA-Z0-9]+)?$/, `=s${size}`);
@@ -370,6 +398,7 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
     return jsonResponse({
       superAdminEmail: superAdmin,
       driveApiConfigured: Boolean(env.GOOGLE_DRIVE_API_KEY?.trim()),
+      persistentStorage: Boolean(env.AXIOZENT_KV),
     });
   }
 
@@ -613,6 +642,7 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       .filter((g) => auth.isAdmin || g.ownerEmail.toLowerCase() === auth.email)
       .map((g) => ({
         ...g,
+        hasPasscode: Boolean(g.passcodeHash),
         selectionCount: (store.selections[g.slug] || []).length,
       }))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -625,7 +655,9 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
     const auth = await authenticateRequest(request, env, store);
     if (!auth) return jsonResponse({ error: 'Authentication required.' }, 401);
 
-    const body = (await request.json().catch(() => null)) as Partial<WorkerGallery> | null;
+    const body = (await request.json().catch(() => null)) as
+      | (Partial<WorkerGallery> & { clearPasscode?: unknown })
+      | null;
     if (
       !body ||
       !isValidSlug(body.slug) ||
@@ -639,6 +671,13 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
     const existing = store.galleries[body.slug];
     if (existing && !auth.isAdmin && existing.ownerEmail.toLowerCase() !== auth.email) {
       return jsonResponse({ error: 'Forbidden.' }, 403);
+    }
+
+    let nextPasscodeHash = existing?.passcodeHash || '';
+    if (body.clearPasscode === true || body.passcodeHash === '') {
+      nextPasscodeHash = '';
+    } else if (isValidSha256Hex(body.passcodeHash)) {
+      nextPasscodeHash = body.passcodeHash;
     }
 
     const gallery: WorkerGallery = {
@@ -662,6 +701,7 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
         typeof body.whatsappNumber === 'string'
           ? body.whatsappNumber.replace(/[^0-9+]/g, '').slice(0, 20)
           : '',
+      passcodeHash: nextPasscodeHash,
     };
 
     store.galleries[gallery.slug] = gallery;
@@ -669,11 +709,34 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       store.selections[gallery.slug] = [];
     }
     await saveStore(env, store);
-    return jsonResponse({ ok: true, gallery });
+    return jsonResponse({ ok: true, gallery: toPublicGallery(gallery) });
   }
 
   if (path.startsWith('/api/galleries/')) {
-    const slug = path.replace('/api/galleries/', '');
+    const remainder = path.replace('/api/galleries/', '');
+    if (remainder.endsWith('/verify-passcode') && method === 'POST') {
+      const slug = remainder.slice(0, -'/verify-passcode'.length);
+      if (!isValidSlug(slug)) {
+        return jsonResponse({ error: 'Invalid gallery slug.' }, 400);
+      }
+      const store = await loadStore(env);
+      const gallery = store.galleries[slug];
+      if (!gallery) {
+        return jsonResponse({ error: 'Gallery not found.' }, 404);
+      }
+      if (!gallery.passcodeHash) {
+        return jsonResponse({ valid: true });
+      }
+      const body = (await request.json().catch(() => null)) as { passcode?: unknown } | null;
+      const passcodeRaw = body?.passcode;
+      if (typeof passcodeRaw !== 'string' || !passcodeRaw.trim() || passcodeRaw.length > 128) {
+        return jsonResponse({ valid: false });
+      }
+      const candidate = await hashWorkerPasscode(slug, passcodeRaw);
+      return jsonResponse({ valid: constantTimeStringEqual(candidate, gallery.passcodeHash) });
+    }
+
+    const slug = remainder;
     if (!isValidSlug(slug)) {
       return jsonResponse({ error: 'Invalid gallery slug.' }, 400);
     }
@@ -683,7 +746,7 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       const gallery = store.galleries[slug];
       if (!gallery) return jsonResponse({ error: 'Gallery not found.' }, 404);
       return jsonResponse({
-        gallery,
+        gallery: toPublicGallery(gallery),
         selections: store.selections[slug] || [],
       });
     }

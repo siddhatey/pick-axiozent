@@ -8,9 +8,12 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Eye,
+  EyeOff,
   Grid2x2,
   Grid3x3,
   Image as ImageIcon,
+  Lock,
   MessageCircle,
   Search,
   Send,
@@ -31,9 +34,11 @@ import { downloadSelectionsCsv } from '../lib/csvExport';
 import {
   type DrivePhoto,
   decodeGalleryShareParam,
+  encodeGalleryShareParam,
   fetchDriveFilesClient,
   safeFetchJson,
 } from '../lib/driveClient';
+import { hashGalleryPasscode } from '../lib/passcode';
 
 export function GalleryViewPage() {
   const { slug = '' } = useParams<{ slug: string }>();
@@ -54,6 +59,11 @@ export function GalleryViewPage() {
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const [showScrollTop, setShowScrollTop] = useState(false);
   const [syncNotice, setSyncNotice] = useState('');
+  const [unlocked, setUnlocked] = useState(false);
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [passcodeError, setPasscodeError] = useState('');
+  const [verifyingPasscode, setVerifyingPasscode] = useState(false);
+  const [showPasscode, setShowPasscode] = useState(false);
 
   const touchStartX = useRef<number | null>(null);
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -73,9 +83,14 @@ export function GalleryViewPage() {
       setLoading(true);
       setErrorMsg('');
       setSubmittedScreen(false);
+      setUnlocked(false);
+      setPasscodeInput('');
+      setPasscodeError('');
+      setPhotos([]);
       await getWasmDb();
 
-      let gal = await getGalleryBySlug(slug);
+      const localGal = await getGalleryBySlug(slug);
+      let gal = localGal;
       let serverSelections: Array<{
         filename: string;
         drive_file_id: string;
@@ -91,34 +106,45 @@ export function GalleryViewPage() {
         }>;
       }>(`/api/galleries/${encodeURIComponent(slug)}`);
 
+      const sharedParam = searchParams.get('d');
+      const decodedShare = sharedParam ? decodeGalleryShareParam(slug, sharedParam) : null;
+
       if (res.isJsonApi && res.ok && res.data?.gallery) {
+        const srvGal = res.data.gallery;
+        const hasPass = Boolean(srvGal.hasPasscode);
         gal = {
-          ...res.data.gallery,
-          whatsappNumber: res.data.gallery.whatsappNumber || '',
+          ...srvGal,
+          whatsappNumber: srvGal.whatsappNumber || '',
+          passcodeHash: hasPass
+            ? localGal?.passcodeHash || decodedShare?.passcodeHash || ''
+            : '',
+          hasPasscode: hasPass,
         };
         await saveGallery(gal);
         if (Array.isArray(res.data.selections) && res.data.selections.length > 0) {
           serverSelections = res.data.selections;
         }
-      }
-
-      if (!gal) {
-        const sharedParam = searchParams.get('d');
-        if (sharedParam) {
-          const decoded = decodeGalleryShareParam(slug, sharedParam);
-          if (decoded) {
-            gal = decoded;
-            await saveGallery(gal);
-          }
-        }
+      } else if (decodedShare) {
+        gal = decodedShare;
+        await saveGallery(gal);
       }
 
       if (!gal) {
         if (active) {
-          setErrorMsg('This gallery link was not found or has been removed.');
+          setErrorMsg(
+            sharedParam
+              ? 'This gallery link appears incomplete or invalid. Request a fresh link from the studio.'
+              : 'This gallery link was not found on this device. Open the gallery in the studio browser and use Copy Link to get the full shareable URL.'
+          );
           setLoading(false);
         }
         return;
+      }
+
+      if (!sharedParam && gal && (gal.passcodeHash || !gal.hasPasscode)) {
+        const shareToken = encodeGalleryShareParam(gal);
+        const nextUrl = `${window.location.pathname}?d=${shareToken}`;
+        window.history.replaceState(null, '', nextUrl);
       }
 
       const localSelections = await getSelections(slug);
@@ -130,6 +156,17 @@ export function GalleryViewPage() {
       const map: Record<string, { filename: string; selectedAt: string }> = {};
       for (const s of finalSelections) {
         map[s.driveFileId] = { filename: s.filename, selectedAt: s.selectedAt };
+      }
+
+      const requiresPasscode = Boolean(gal.hasPasscode || gal.passcodeHash);
+      if (requiresPasscode) {
+        if (active) {
+          setGallery(gal);
+          setSelectedMap(map);
+          setUnlocked(false);
+          setLoading(false);
+        }
+        return;
       }
 
       const driveRes = await fetchDriveFilesClient(gal.driveFolderId);
@@ -149,6 +186,7 @@ export function GalleryViewPage() {
         setGallery(gal);
         setSelectedMap(map);
         setPhotos(driveRes.files || []);
+        setUnlocked(true);
         setLoading(false);
       }
     }
@@ -283,6 +321,56 @@ export function GalleryViewPage() {
     }
   };
 
+  const handleUnlockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!gallery) return;
+    const trimmed = passcodeInput.trim();
+    if (!trimmed) {
+      setPasscodeError('Enter the gallery password.');
+      return;
+    }
+
+    setVerifyingPasscode(true);
+    setPasscodeError('');
+
+    try {
+      let valid = false;
+      const verifyRes = await safeFetchJson<{ valid?: boolean; error?: string }>(
+        `/api/galleries/${encodeURIComponent(gallery.slug)}/verify-passcode`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ passcode: trimmed }),
+        }
+      );
+
+      if (verifyRes.isJsonApi && verifyRes.ok && verifyRes.data) {
+        valid = Boolean(verifyRes.data.valid);
+      } else if (gallery.passcodeHash) {
+        const candidateHash = await hashGalleryPasscode(gallery.slug, trimmed);
+        valid = candidateHash === gallery.passcodeHash;
+      }
+
+      if (!valid) {
+        setPasscodeError('Incorrect password. Please try again or contact the studio.');
+        return;
+      }
+
+      const driveRes = await fetchDriveFilesClient(gallery.driveFolderId);
+      if (!driveRes.ok) {
+        setErrorMsg(driveRes.error || 'Could not load photos from Google Drive folder.');
+        setUnlocked(true);
+        return;
+      }
+
+      setPhotos(driveRes.files || []);
+      setPasscodeInput('');
+      setUnlocked(true);
+    } finally {
+      setVerifyingPasscode(false);
+    }
+  };
+
   const handleClientCsvDownload = () => {
     if (!gallery) return;
     const rows = Object.entries(selectedMap).map(([driveId, info]) => ({
@@ -322,6 +410,79 @@ export function GalleryViewPage() {
             className="mt-6 inline-flex min-h-[44px] items-center gap-2 rounded-[12px] bg-[#101E35] px-5 py-2.5 text-sm font-semibold text-white dark:bg-[#00C8F0] dark:text-[#0B1425]"
           >
             <ArrowLeft className="h-4 w-4" />
+            <span>Back to Home</span>
+          </Link>
+        </div>
+      </main>
+    );
+  }
+
+  if (!unlocked) {
+    return (
+      <main className="mx-auto max-w-md px-4 py-16 pb-24 sm:px-6 md:pb-32">
+        <div className="rounded-[24px] border border-[#DCE6F0] bg-white p-7 shadow-sm dark:border-[#263B55] dark:bg-[#101E35] sm:p-9">
+          <div className="inline-flex h-11 w-11 items-center justify-center rounded-[12px] bg-[#00C8F0]/15 text-[#24517D] dark:text-[#00C8F0]">
+            <Lock className="h-5 w-5" />
+          </div>
+          <p className="mt-4 text-xs font-medium text-[#24517D] dark:text-[#00C8F0]">
+            {gallery.studioName}
+          </p>
+          <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-[#101E35] dark:text-white">
+            {gallery.clientName}
+          </h1>
+          <p className="mt-2 text-sm leading-relaxed text-[#64748B] dark:text-[#A9BCD1]">
+            This proof gallery is password protected. Enter the studio passcode to view and select photos.
+          </p>
+
+          <form onSubmit={handleUnlockSubmit} className="mt-6 space-y-4">
+            <div>
+              <label
+                htmlFor="gallery-passcode-entry"
+                className="block text-xs font-medium text-[#101E35] dark:text-white"
+              >
+                Gallery Password
+              </label>
+              <div className="relative mt-1.5">
+                <input
+                  id="gallery-passcode-entry"
+                  type={showPasscode ? 'text' : 'password'}
+                  required
+                  autoFocus
+                  value={passcodeInput}
+                  onChange={(e) => setPasscodeInput(e.target.value)}
+                  placeholder="Enter password"
+                  className="w-full rounded-[12px] border border-[#DCE6F0] bg-[#F5F8FC] py-3 pl-4 pr-11 text-sm text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPasscode((v) => !v)}
+                  aria-label={showPasscode ? 'Hide password' : 'Show password'}
+                  className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-lg text-[#64748B] hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white"
+                >
+                  {showPasscode ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+
+            {passcodeError && (
+              <p className="text-xs font-medium text-[#E5484D]">{passcodeError}</p>
+            )}
+
+            <button
+              type="submit"
+              disabled={verifyingPasscode}
+              className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#101E35] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#24517D] disabled:opacity-60 dark:bg-[#00C8F0] dark:text-[#0B1425] dark:hover:bg-[#33D6F5]"
+            >
+              <Lock className="h-4 w-4" />
+              <span>{verifyingPasscode ? 'Verifying...' : 'Unlock Gallery'}</span>
+            </button>
+          </form>
+
+          <Link
+            to="/"
+            className="mt-6 inline-flex items-center gap-1.5 text-xs font-medium text-[#64748B] underline underline-offset-4 hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
             <span>Back to Home</span>
           </Link>
         </div>
@@ -607,6 +768,7 @@ export function GalleryViewPage() {
                           src={photo.thumbnailUrl}
                           alt={photo.name}
                           loading="lazy"
+                          decoding="async"
                           draggable={false}
                           onContextMenu={(e) => e.preventDefault()}
                           onError={() =>
