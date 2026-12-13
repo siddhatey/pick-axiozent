@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileText,
   FolderOpen,
+  Image as ImageIcon,
   Images,
   Lock,
   LogOut,
@@ -47,9 +48,11 @@ import {
   replaceSelections,
   saveGallery,
   saveStudioProfile,
+  setActiveSuperAdminEmail,
+  upsertApprovedEmail,
 } from '../lib/wasmDb';
 import { extractDriveFolderId, isValidEmail, slugify } from '../lib/driveUtils';
-import { downloadSelectionsCsv } from '../lib/csvExport';
+import { downloadRawCsvString, downloadSelectionsCsv } from '../lib/csvExport';
 import { downloadSelectedPhotosZip } from '../lib/zipExport';
 import {
   type DrivePhoto,
@@ -84,12 +87,19 @@ export function DashboardPage() {
   const [emailInput, setEmailInput] = useState(initialSession.email);
   const [checking, setChecking] = useState(true);
   const [backendApiActive, setBackendApiActive] = useState(true);
+  const [persistentStorageEnabled, setPersistentStorageEnabled] = useState<boolean | null>(null);
+  const [realtimeCapabilities, setRealtimeCapabilities] = useState<{ sse: boolean; ws: boolean }>({
+    sse: false,
+    ws: false,
+  });
   const [accessState, setAccessState] = useState<{
     checkedEmail: string;
     approved: boolean;
     isAdmin: boolean;
   } | null>(null);
+  const [signInError, setSignInError] = useState('');
   const [superAdminEmail, setSuperAdminEmail] = useState(getActiveSuperAdminEmailSync());
+  const didAutoInitRef = useRef(false);
 
   const [activeTab, setActiveTab] = useState<DashboardTab>('galleries');
 
@@ -134,7 +144,12 @@ export function DashboardPage() {
     selections: SelectionRecord[];
     loading: boolean;
   } | null>(null);
+  const [brokenReviewImages, setBrokenReviewImages] = useState<Record<string, boolean>>({});
+  const [clearingNotifId, setClearingNotifId] = useState<string | null>(null);
+  const [bufferNotice, setBufferNotice] = useState('');
   const knownNotifIdsRef = useRef<Set<string> | null>(null);
+  const notifPollInFlightRef = useRef(false);
+  const reviewModalSlugRef = useRef<string | null>(null);
 
   // Admin state
   const [approvedEmails, setApprovedEmails] = useState<ApprovedEmailRecord[]>([]);
@@ -155,6 +170,10 @@ export function DashboardPage() {
   useEffect(() => {
     galleriesRef.current = galleries;
   }, [galleries]);
+
+  useEffect(() => {
+    reviewModalSlugRef.current = reviewModal?.gallery.slug ?? null;
+  }, [reviewModal]);
 
   const extractedFolderId = useMemo(() => extractDriveFolderId(driveUrl), [driveUrl]);
 
@@ -226,97 +245,183 @@ export function DashboardPage() {
 
   const loadNotifications = useCallback(
     async (slugList: string[], notifyNew: boolean) => {
-      const slugsParam = slugList.slice(0, 100).join(',');
-      const res = await authedFetchJson<{
-        notifications?: SubmissionNotificationRecord[];
-        unreadCount?: number;
-      }>(`/api/notifications?slugs=${encodeURIComponent(slugsParam)}`);
-      if (!res.isJsonApi || !res.ok || !res.data) return;
+      if (notifPollInFlightRef.current) return;
+      notifPollInFlightRef.current = true;
+      try {
+        const slugsParam = slugList.slice(0, 100).join(',');
+        const res = await authedFetchJson<{
+          notifications?: SubmissionNotificationRecord[];
+          unreadCount?: number;
+          galleryStates?: Array<{
+            slug: string;
+            ownerEmail: string;
+            studioName: string;
+            clientName: string;
+            driveFolderId: string;
+            targetCount: number | null;
+            selectionCount: number;
+            submittedAt: string | null;
+          }>;
+        }>(`/api/notifications?slugs=${encodeURIComponent(slugsParam)}`);
+        if (!res.isJsonApi || !res.ok || !res.data) return;
 
-      const list = Array.isArray(res.data.notifications) ? res.data.notifications : [];
-      const unread = typeof res.data.unreadCount === 'number' ? res.data.unreadCount : 0;
-      setNotifications(list);
-      setUnreadCount(unread);
-      updatePwaBadge(unread);
+        const list = Array.isArray(res.data.notifications) ? res.data.notifications : [];
+        const unread = typeof res.data.unreadCount === 'number' ? res.data.unreadCount : 0;
+        const galleryStates = Array.isArray(res.data.galleryStates)
+          ? res.data.galleryStates
+          : [];
+        setNotifications(list);
+        setUnreadCount(unread);
+        updatePwaBadge(unread);
 
-      const currentGalleries = galleriesRef.current;
-      const currentMap = new Map(currentGalleries.map((g) => [g.slug, g]));
-      let needsGallerySync = false;
+        const currentMap = new Map(galleriesRef.current.map((g) => [g.slug, g]));
+        const slugsNeedingFetch = new Set<string>();
+        const clearedLiveSlugs = new Set<string>();
+        let localChanged = false;
 
-      if (knownNotifIdsRef.current === null) {
-        knownNotifIdsRef.current = new Set(list.map((n) => n.id));
-        for (const item of list) {
-          const existingGal = currentMap.get(item.gallerySlug);
-          if (
-            !existingGal ||
-            !existingGal.submittedAt ||
-            (existingGal.selectionCount ?? 0) !== item.selectedCount
-          ) {
-            needsGallerySync = true;
-            break;
-          }
-        }
-      } else {
-        for (const item of list) {
-          const isNew = !knownNotifIdsRef.current.has(item.id);
-          if (isNew) {
-            knownNotifIdsRef.current.add(item.id);
-            needsGallerySync = true;
-            if (notifyNew && !item.read) {
-              void showSubmissionSystemNotification(item);
-            }
-          } else {
-            const existingGal = currentMap.get(item.gallerySlug);
-            if (
-              !existingGal ||
-              !existingGal.submittedAt ||
-              (existingGal.selectionCount ?? 0) !== item.selectedCount
-            ) {
-              needsGallerySync = true;
+        if (knownNotifIdsRef.current === null) {
+          knownNotifIdsRef.current = new Set(list.map((n) => n.id));
+        } else {
+          for (const item of list) {
+            if (!knownNotifIdsRef.current.has(item.id)) {
+              knownNotifIdsRef.current.add(item.id);
+              if (notifyNew && !item.read) {
+                void showSubmissionSystemNotification(item);
+              }
             }
           }
         }
-      }
 
-      if (needsGallerySync) {
-        const galRes = await authedFetchJson<{ galleries?: GalleryRecord[] }>('/api/galleries');
-        if (galRes.isJsonApi && galRes.ok && Array.isArray(galRes.data?.galleries)) {
-          for (const g of galRes.data.galleries) {
+        // Apply latest submitted notifications directly into SQLite WASM without extra roundtrips
+        const notifSelectionsBySlug = new Map<string, SubmissionNotificationRecord>();
+        for (const item of list) {
+          if (!notifSelectionsBySlug.has(item.gallerySlug)) {
+            notifSelectionsBySlug.set(item.gallerySlug, item);
+          }
+        }
+
+        for (const [slug, item] of notifSelectionsBySlug.entries()) {
+          const existingGal = currentMap.get(slug);
+          if (!existingGal) {
             await saveGallery({
-              ...g,
-              whatsappNumber: g.whatsappNumber || '',
+              id: `gal_notif_${slug}`,
+              slug,
+              ownerEmail: item.ownerEmail || accessState?.checkedEmail || '',
+              studioName: item.studioName,
+              clientName: item.clientName,
+              driveFolderId: item.driveFolderId || 'demo',
+              driveFolderUrl: `https://drive.google.com/drive/folders/${item.driveFolderId || 'demo'}`,
+              targetCount: null,
+              createdAt: item.submittedAt,
+              submittedAt: item.submittedAt,
+              whatsappNumber: '',
             });
+            localChanged = true;
+          } else if (existingGal.submittedAt !== item.submittedAt) {
+            await markGallerySubmitted(slug, item.submittedAt);
+            localChanged = true;
+          }
+
+          if (Array.isArray(item.selections) && item.selections.length > 0) {
+            if (!existingGal || (existingGal.selectionCount ?? 0) !== item.selections.length) {
+              await replaceSelections(slug, item.selections);
+              localChanged = true;
+            }
+          } else if (!existingGal || (existingGal.selectionCount ?? 0) !== item.selectedCount) {
+            slugsNeedingFetch.add(slug);
           }
         }
 
-        const latestBySlug = new Map<string, SubmissionNotificationRecord>();
-        for (const item of list) {
-          if (!latestBySlug.has(item.gallerySlug)) {
-            latestBySlug.set(item.gallerySlug, item);
+        // Detect live picks (submitted: false) or newly recovered galleries via galleryStates
+        for (const gs of galleryStates) {
+          const existingGal = currentMap.get(gs.slug);
+          if (!existingGal) {
+            await saveGallery({
+              id: `gal_srv_${gs.slug}`,
+              slug: gs.slug,
+              ownerEmail: gs.ownerEmail,
+              studioName: gs.studioName,
+              clientName: gs.clientName,
+              driveFolderId: gs.driveFolderId,
+              driveFolderUrl: `https://drive.google.com/drive/folders/${gs.driveFolderId}`,
+              targetCount: gs.targetCount,
+              createdAt: gs.submittedAt || new Date().toISOString(),
+              submittedAt: gs.submittedAt,
+              whatsappNumber: '',
+            });
+            localChanged = true;
+            if (gs.selectionCount > 0) {
+              slugsNeedingFetch.add(gs.slug);
+            }
+            continue;
+          }
+
+          if (gs.submittedAt && existingGal.submittedAt !== gs.submittedAt) {
+            await markGallerySubmitted(gs.slug, gs.submittedAt);
+            localChanged = true;
+          }
+
+          const localCount = existingGal.selectionCount ?? 0;
+          if (gs.selectionCount > 0 && gs.selectionCount !== localCount) {
+            slugsNeedingFetch.add(gs.slug);
+          } else if (!gs.submittedAt && gs.selectionCount === 0 && localCount > 0) {
+            // Client deselected all photos during active live picking
+            clearedLiveSlugs.add(gs.slug);
           }
         }
 
-        for (const [slug, item] of latestBySlug.entries()) {
-          await markGallerySubmitted(slug, item.submittedAt);
-          const selRes = await safeFetchJson<{
-            selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
-          }>(`/api/selections?slug=${encodeURIComponent(slug)}`);
-          if (
-            selRes.isJsonApi &&
-            selRes.ok &&
-            Array.isArray(selRes.data?.selections) &&
-            selRes.data.selections.length > 0
-          ) {
-            await replaceSelections(slug, selRes.data.selections);
-          } else if (Array.isArray(item.selections) && item.selections.length > 0) {
-            await replaceSelections(slug, item.selections);
+        for (const slug of clearedLiveSlugs) {
+          await replaceSelections(slug, []);
+          localChanged = true;
+        }
+
+        if (slugsNeedingFetch.size > 0) {
+          const fetched = await Promise.all(
+            Array.from(slugsNeedingFetch).map(async (slug) => {
+              const selRes = await authedFetchJson<{
+                selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+                submittedAt?: string | null;
+              }>(`/api/selections?slug=${encodeURIComponent(slug)}`);
+              return { slug, selRes };
+            })
+          );
+          for (const { slug, selRes } of fetched) {
+            if (selRes.isJsonApi && selRes.ok && selRes.data) {
+              if (Array.isArray(selRes.data.selections) && selRes.data.selections.length > 0) {
+                await replaceSelections(slug, selRes.data.selections);
+                localChanged = true;
+              }
+              if (selRes.data.submittedAt) {
+                await markGallerySubmitted(slug, selRes.data.submittedAt);
+                localChanged = true;
+              }
+            }
           }
         }
 
-        const refreshed = await listGalleries(
-          accessState?.isAdmin ? undefined : accessState?.checkedEmail
-        );
-        setGalleries(refreshed);
+        if (localChanged) {
+          const refreshed = await listGalleries(
+            accessState?.isAdmin ? undefined : accessState?.checkedEmail
+          );
+          setGalleries(refreshed);
+
+          const openSlug = reviewModalSlugRef.current;
+          if (openSlug && (slugsNeedingFetch.has(openSlug) || clearedLiveSlugs.has(openSlug) || notifSelectionsBySlug.has(openSlug))) {
+            const latestSels = await getSelections(openSlug);
+            const refreshedGal = refreshed.find((g) => g.slug === openSlug);
+            setReviewModal((prev) =>
+              prev && prev.gallery.slug === openSlug
+                ? {
+                    gallery: refreshedGal || prev.gallery,
+                    selections: latestSels,
+                    loading: false,
+                  }
+                : prev
+            );
+          }
+        }
+      } finally {
+        notifPollInFlightRef.current = false;
       }
     },
     [accessState, authedFetchJson]
@@ -332,49 +437,71 @@ export function DashboardPage() {
         undefined,
         email
       );
-      const serverSlugs = new Set<string>();
-      if (serverGalRes.isJsonApi && serverGalRes.ok && serverGalRes.data?.galleries) {
-        for (const g of serverGalRes.data.galleries) {
-          serverSlugs.add(g.slug);
-          await saveGallery({
-            ...g,
-            whatsappNumber: g.whatsappNumber || '',
-          });
-        }
+      const serverGalleries =
+        serverGalRes.isJsonApi && serverGalRes.ok && serverGalRes.data?.galleries
+          ? serverGalRes.data.galleries
+          : [];
+      const serverGalMap = new Map(serverGalleries.map((g) => [g.slug, g]));
+
+      for (const g of serverGalleries) {
+        await saveGallery({
+          ...g,
+          whatsappNumber: g.whatsappNumber || '',
+        });
       }
 
       const localBeforePush = await listGalleries(isAdmin ? undefined : email);
       if (serverGalRes.isJsonApi && serverGalRes.ok) {
-        for (const localGal of localBeforePush) {
-          if (!serverSlugs.has(localGal.slug) && localGal.slug !== 'demo-editorial-wedding') {
-            await authedFetchJson(
-              '/api/galleries',
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(localGal),
-              },
-              email
-            );
-          }
+        const missingOnServer = localBeforePush.filter(
+          (localGal) =>
+            !serverGalMap.has(localGal.slug) && localGal.slug !== 'demo-editorial-wedding'
+        );
+        if (missingOnServer.length > 0) {
+          await Promise.all(
+            missingOnServer.map((localGal) =>
+              authedFetchJson(
+                '/api/galleries',
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(localGal),
+                },
+                email
+              )
+            )
+          );
         }
       }
 
-      const allSlugsToSync = new Set<string>([
-        ...Array.from(serverSlugs),
-        ...localBeforePush.map((g) => g.slug),
-      ]);
-      for (const slug of allSlugsToSync) {
-        const selRes = await safeFetchJson<{
-          selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
-          submittedAt?: string | null;
-        }>(`/api/selections?slug=${encodeURIComponent(slug)}`);
-        if (selRes.isJsonApi && selRes.ok && selRes.data) {
-          if (Array.isArray(selRes.data.selections) && selRes.data.selections.length > 0) {
-            await replaceSelections(slug, selRes.data.selections);
-          }
-          if (selRes.data.submittedAt) {
-            await markGallerySubmitted(slug, selRes.data.submittedAt);
+      const localCountMap = new Map(
+        localBeforePush.map((g) => [g.slug, g.selectionCount ?? 0])
+      );
+      const slugsNeedingSync = serverGalleries
+        .filter((g) => {
+          const srvCount = g.selectionCount ?? 0;
+          const localCount = localCountMap.get(g.slug) ?? 0;
+          return srvCount > 0 && srvCount !== localCount;
+        })
+        .map((g) => g.slug);
+
+      if (slugsNeedingSync.length > 0) {
+        const results = await Promise.all(
+          slugsNeedingSync.map(async (slug) => {
+            const selRes = await authedFetchJson<{
+              selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+              submittedAt?: string | null;
+            }>(`/api/selections?slug=${encodeURIComponent(slug)}`, undefined, email);
+            return { slug, selRes };
+          })
+        );
+        for (const { slug, selRes } of results) {
+          if (selRes.isJsonApi && selRes.ok && selRes.data) {
+            if (Array.isArray(selRes.data.selections) && selRes.data.selections.length > 0) {
+              await replaceSelections(slug, selRes.data.selections);
+            }
+            if (selRes.data.submittedAt) {
+              await markGallerySubmitted(slug, selRes.data.submittedAt);
+            }
           }
         }
       }
@@ -401,7 +528,7 @@ export function DashboardPage() {
             await markGallerySubmitted(n.gallerySlug, n.submittedAt);
             if (Array.isArray(n.selections) && n.selections.length > 0) {
               const existingLocal = await getSelections(n.gallerySlug);
-              if (existingLocal.length === 0) {
+              if (existingLocal.length === 0 || existingLocal.length !== n.selections.length) {
                 await replaceSelections(n.gallerySlug, n.selections);
               }
             }
@@ -455,6 +582,7 @@ export function DashboardPage() {
   const verifyEmail = useCallback(
     async (rawEmail: string) => {
       const normalized = rawEmail.trim().toLowerCase();
+      setSignInError('');
       if (!normalized || !isValidEmail(normalized)) {
         setAccessState(null);
         setChecking(false);
@@ -471,23 +599,43 @@ export function DashboardPage() {
       const authRes = await safeFetchJson<{
         approved?: boolean;
         isAdmin?: boolean;
+        studioName?: string;
         token?: string;
         superAdminEmail?: string;
+        error?: string;
       }>('/api/auth/session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: normalized }),
       });
 
+      if (authRes.status === 429) {
+        setSignInError(
+          authRes.data?.error || 'Too many sign-in attempts. Please wait a minute and try again.'
+        );
+        setAccessState(null);
+        setChecking(false);
+        return;
+      }
+
       if (authRes.isJsonApi && authRes.ok && authRes.data) {
         setBackendApiActive(true);
         if (authRes.data.superAdminEmail) {
+          setActiveSuperAdminEmail(authRes.data.superAdminEmail);
           setSuperAdminEmail(authRes.data.superAdminEmail);
         }
         if (authRes.data.approved && authRes.data.token) {
           approved = true;
           isAdmin = Boolean(authRes.data.isAdmin);
           setInMemorySession(normalized, authRes.data.token);
+          const srvStudioName = (authRes.data.studioName || '').trim();
+          await upsertApprovedEmail(normalized, srvStudioName, true);
+          if (srvStudioName) {
+            const existingProfile = await getStudioProfile(normalized);
+            if (!existingProfile.studioName.trim()) {
+              await saveStudioProfile(normalized, srvStudioName, '');
+            }
+          }
         } else {
           approved = false;
           isAdmin = false;
@@ -518,31 +666,121 @@ export function DashboardPage() {
   );
 
   useEffect(() => {
-    safeFetchJson<{ superAdminEmail?: string }>('/api/config').then((cfg) => {
-      if (cfg.isJsonApi && cfg.ok && cfg.data?.superAdminEmail) {
-        setSuperAdminEmail(cfg.data.superAdminEmail);
+    if (didAutoInitRef.current) return;
+    didAutoInitRef.current = true;
+
+    safeFetchJson<{
+      persistentStorage?: boolean;
+      realtimeSse?: boolean;
+      realtimeWs?: boolean;
+    }>('/api/config').then((cfg) => {
+      if (cfg.isJsonApi && cfg.ok && cfg.data) {
+        if (typeof cfg.data.persistentStorage === 'boolean') {
+          setPersistentStorageEnabled(cfg.data.persistentStorage);
+        }
+        setRealtimeCapabilities({
+          sse: Boolean(cfg.data.realtimeSse),
+          ws: Boolean(cfg.data.realtimeWs),
+        });
       }
     });
 
-    if (signedInEmail) {
-      verifyEmail(signedInEmail);
+    const initialEmail = getInMemorySession().email;
+    if (initialEmail) {
+      void verifyEmail(initialEmail);
     } else {
       getWasmDb().then(() => {
         setSuperAdminEmail(getActiveSuperAdminEmailSync());
         setChecking(false);
       });
     }
-  }, [signedInEmail, verifyEmail]);
+  }, [verifyEmail]);
 
-  // Poll for incoming client submission notifications while Studio Dashboard is active
+  // Instant real-time sync (BroadcastChannel + SSE + Durable Object WebSocket + 2.5s active poll)
   useEffect(() => {
     if (!accessState?.approved || !backendApiActive) return;
 
+    let active = true;
+    const sseAbort = new AbortController();
+    let ws: WebSocket | null = null;
+    let bc: BroadcastChannel | null = null;
+
     const checkNow = () => {
+      if (!active) return;
       const slugList = galleriesRef.current.map((g) => g.slug);
       void loadNotifications(slugList, true);
     };
-    const interval = window.setInterval(checkNow, 8000);
+
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel('axiozent_pick_sync');
+        bc.onmessage = () => checkNow();
+      }
+    } catch {
+      // ignore unsupported BroadcastChannel
+    }
+
+    const token = getInMemorySession().token;
+    if (token) {
+      // 1) Cloudflare Durable Object WebSocket push (only when Worker DO is active)
+      if (realtimeCapabilities.ws) {
+        try {
+          const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+          ws = new WebSocket(`${wsProto}//${window.location.host}/api/live`);
+          ws.addEventListener('open', () => {
+            ws?.send(JSON.stringify({ type: 'auth', token }));
+          });
+          ws.addEventListener('message', (ev) => {
+            try {
+              const msg = JSON.parse(String(ev.data)) as { type?: string };
+              if (msg.type === 'sync') checkNow();
+            } catch {
+              // ignore
+            }
+          });
+        } catch {
+          ws = null;
+        }
+      }
+
+      // 2) Express SSE live stream (only when Node/Express SSE is active)
+      if (realtimeCapabilities.sse) {
+        void (async () => {
+          try {
+            const res = await fetch('/api/events', {
+              headers: { Authorization: `Bearer ${token}` },
+              signal: sseAbort.signal,
+              cache: 'no-store',
+            });
+            const ct = (res.headers.get('content-type') || '').toLowerCase();
+            if (!res.ok || !ct.includes('text/event-stream') || !res.body) return;
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = '';
+            while (active) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buf += decoder.decode(value, { stream: true });
+              const frames = buf.split('\n\n');
+              buf = frames.pop() || '';
+              for (const frame of frames) {
+                if (frame.includes('"type":"sync"')) {
+                  checkNow();
+                }
+              }
+            }
+          } catch {
+            // SSE closed or aborted
+          }
+        })();
+      }
+    }
+
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        checkNow();
+      }
+    }, 2500);
     const onFocus = () => checkNow();
     const onVisibility = () => {
       if (document.visibilityState === 'visible') checkNow();
@@ -551,11 +789,27 @@ export function DashboardPage() {
     document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
+      active = false;
+      sseAbort.abort();
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (bc) {
+        try {
+          bc.close();
+        } catch {
+          // ignore
+        }
+      }
       window.clearInterval(interval);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [accessState?.approved, backendApiActive, loadNotifications]);
+  }, [accessState?.approved, backendApiActive, loadNotifications, realtimeCapabilities.sse, realtimeCapabilities.ws]);
 
   const handleEnableNotifications = async () => {
     const res = await requestBrowserNotificationPermission();
@@ -574,6 +828,81 @@ export function DashboardPage() {
     updatePwaBadge(0);
   };
 
+  const handleClearNotification = async (notifId?: string) => {
+    setClearingNotifId(notifId || 'all');
+    setBufferNotice('');
+    try {
+      const slugs = galleries.map((g) => g.slug);
+      const res = await authedFetchJson<{ ok?: boolean; unreadCount?: number }>('/api/notifications/clear', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(notifId ? { id: notifId } : { all: true }),
+          slugs,
+          clearSelections: true,
+        }),
+      });
+      if (res.isJsonApi && res.ok) {
+        setNotifications((prev) => (notifId ? prev.filter((n) => n.id !== notifId) : []));
+        const nextUnread = typeof res.data?.unreadCount === 'number' ? res.data.unreadCount : 0;
+        setUnreadCount(nextUnread);
+        updatePwaBadge(nextUnread);
+        setBufferNotice(
+          notifId
+            ? 'Cleared delivery buffer on server. Selected photos remain saved in Studio Dashboard.'
+            : 'Cleared cloud CSV delivery buffer. All selections remain saved in Studio Dashboard.'
+        );
+      }
+    } finally {
+      setClearingNotifId(null);
+    }
+  };
+
+  const handleDownloadNotificationCsvAndClear = async (notif: SubmissionNotificationRecord) => {
+    setClearingNotifId(notif.id);
+    setBufferNotice('');
+    try {
+      if (Array.isArray(notif.selections) && notif.selections.length > 0) {
+        await replaceSelections(notif.gallerySlug, notif.selections);
+        await markGallerySubmitted(notif.gallerySlug, notif.submittedAt);
+      }
+
+      if (notif.csv && notif.csv.trim()) {
+        downloadRawCsvString(notif.gallerySlug, notif.csv);
+      } else {
+        const rows = await resolveEffectiveSelections(notif.gallerySlug);
+        if (rows.length > 0) {
+          downloadSelectionsCsv(notif.gallerySlug, rows);
+        }
+      }
+
+      const res = await authedFetchJson<{ ok?: boolean; unreadCount?: number }>('/api/notifications/clear', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: notif.id,
+          slugs: [notif.gallerySlug],
+          clearSelections: true,
+        }),
+      });
+      if (res.isJsonApi && res.ok) {
+        setNotifications((prev) => prev.filter((n) => n.id !== notif.id));
+        const nextUnread = typeof res.data?.unreadCount === 'number' ? res.data.unreadCount : 0;
+        setUnreadCount(nextUnread);
+        updatePwaBadge(nextUnread);
+        if (accessState) {
+          const list = await listGalleries(accessState.isAdmin ? undefined : accessState.checkedEmail);
+          setGalleries(list);
+        }
+        setBufferNotice(
+          `Downloaded CSV for ${notif.clientName} and cleared its temporary server storage.`
+        );
+      }
+    } finally {
+      setClearingNotifId(null);
+    }
+  };
+
   const handleRefreshSubmissions = async () => {
     if (!accessState?.approved || refreshingWorkspace) return;
     setRefreshingWorkspace(true);
@@ -585,6 +914,7 @@ export function DashboardPage() {
   };
 
   const handleOpenReviewModal = async (gal: GalleryRecord, notifId?: string) => {
+    setBrokenReviewImages({});
     const initialSelections = await getSelections(gal.slug);
     setReviewModal({ gallery: gal, selections: initialSelections, loading: true });
 
@@ -593,7 +923,7 @@ export function DashboardPage() {
         (notifId && n.id === notifId) ||
         (n.gallerySlug === gal.slug && Array.isArray(n.selections) && n.selections.length > 0)
     );
-    const selRes = await safeFetchJson<{
+    const selRes = await authedFetchJson<{
       selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
     }>(`/api/selections?slug=${encodeURIComponent(gal.slug)}`);
     const serverSelections =
@@ -757,9 +1087,17 @@ export function DashboardPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(gallery),
       });
-      if (!syncRes.isJsonApi || !syncRes.ok) {
+      if (syncRes.isJsonApi && !syncRes.ok) {
+        await deleteGalleryBySlug(slug);
+        setCreateError(
+          syncRes.data?.error ||
+            'Could not save gallery to the studio server. Please sign in again and retry.'
+        );
+        return;
+      }
+      if (!syncRes.isJsonApi) {
         setCsvNotice(
-          'Gallery saved locally, but could not sync to the studio server right now. Tap Refresh once connected before sharing the link.'
+          'Gallery saved locally, but could not reach the studio server right now. Tap Refresh once connected before sharing the link.'
         );
       }
 
@@ -784,10 +1122,13 @@ export function DashboardPage() {
     setEditSaving(true);
     try {
       let nextPasscodeHash = editingGallery.passcodeHash || '';
+      let nextHasPasscode = Boolean(editingGallery.hasPasscode || editingGallery.passcodeHash);
       if (editClearPasscode) {
         nextPasscodeHash = '';
+        nextHasPasscode = false;
       } else if (editPasscode.trim()) {
         nextPasscodeHash = await hashGalleryPasscode(editingGallery.slug, editPasscode);
+        nextHasPasscode = true;
       }
 
       const updated: GalleryRecord = {
@@ -796,16 +1137,22 @@ export function DashboardPage() {
         studioName: editingGallery.studioName.trim(),
         clientName: editingGallery.clientName.trim(),
         passcodeHash: nextPasscodeHash,
-        hasPasscode: Boolean(nextPasscodeHash),
+        hasPasscode: nextHasPasscode,
       };
       await saveGallery(updated);
+
+      const payload: Record<string, unknown> = {
+        ...updated,
+        clearPasscode: editClearPasscode,
+      };
+      if (!editClearPasscode && !editPasscode.trim()) {
+        delete payload.passcodeHash;
+      }
+
       await authedFetchJson('/api/galleries', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...updated,
-          clearPasscode: editClearPasscode,
-        }),
+        body: JSON.stringify(payload),
       });
 
       setEditingGallery(null);
@@ -848,7 +1195,7 @@ export function DashboardPage() {
   const handleSyncGallerySelections = async (slug: string) => {
     setSyncingSlug(slug);
     try {
-      const res = await safeFetchJson<{
+      const res = await authedFetchJson<{
         selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
         submittedAt?: string | null;
       }>(`/api/selections?slug=${encodeURIComponent(slug)}`);
@@ -877,7 +1224,7 @@ export function DashboardPage() {
 
   const resolveEffectiveSelections = async (slug: string) => {
     let serverRows: Array<{ filename: string; drive_file_id: string; selected_at: string }> = [];
-    const res = await safeFetchJson<{
+    const res = await authedFetchJson<{
       selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
     }>(`/api/selections?slug=${encodeURIComponent(slug)}`);
     if (
@@ -971,10 +1318,9 @@ export function DashboardPage() {
 
   const handleDeleteGallery = async (slug: string) => {
     await deleteGalleryBySlug(slug);
-    await fetch(`/api/galleries/${encodeURIComponent(slug)}`, {
+    await authedFetchJson(`/api/galleries/${encodeURIComponent(slug)}`, {
       method: 'DELETE',
-      headers: { ...getAuthHeaders() },
-    }).catch(() => {});
+    });
     setConfirmDeleteSlug(null);
     if (accessState) {
       await loadWorkspaceData(accessState.checkedEmail, accessState.isAdmin);
@@ -1092,6 +1438,12 @@ export function DashboardPage() {
               />
             </div>
 
+            {signInError && (
+              <p role="alert" className="text-xs font-medium text-[#E5484D]">
+                {signInError}
+              </p>
+            )}
+
             <button
               type="submit"
               className="inline-flex min-h-[46px] w-full items-center justify-center rounded-[12px] bg-[#101E35] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425] dark:hover:bg-[#33D6F5]"
@@ -1121,7 +1473,7 @@ export function DashboardPage() {
   if (!accessState.approved) {
     const requestMessage = `Hello Axiozent Team, please enable Studio Dashboard access on Axiozent Pick for my email: ${accessState.checkedEmail}`;
     const whatsappHref = `https://wa.me/?text=${encodeURIComponent(requestMessage)}`;
-    const mailtoHref = `mailto:${encodeURIComponent(superAdminEmail)}?subject=${encodeURIComponent(
+    const mailtoHref = `mailto:studio@axiozent.com?subject=${encodeURIComponent(
       'Axiozent Pick Studio Access Request'
     )}&body=${encodeURIComponent(requestMessage)}`;
 
@@ -1292,7 +1644,30 @@ export function DashboardPage() {
         </div>
       </div>
 
-      {/* Incoming Submission Notifications Panel */}
+      {persistentStorageEnabled === false && (
+        <div
+          role="alert"
+          className="mt-4 rounded-[14px] border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-4 py-3 text-xs leading-relaxed text-[#92400E] dark:text-[#FCD34D]"
+        >
+          Server cloud storage is not bound on this deployment yet, so cross-device client submissions cannot persist across edge instances. Redeploy with the included SQLite Durable Object configuration (or bind <span className="font-mono">AXIOZENT_KV</span>) to receive all client submissions automatically.
+        </div>
+      )}
+
+      {bufferNotice && (
+        <div className="mt-4 flex items-center justify-between gap-3 rounded-[14px] border border-[#16A36A]/35 bg-[#16A36A]/10 px-4 py-3 text-xs font-medium text-[#101E35] dark:text-white">
+          <span>{bufferNotice}</span>
+          <button
+            type="button"
+            aria-label="Dismiss buffer notice"
+            onClick={() => setBufferNotice('')}
+            className="shrink-0 text-[#64748B] hover:text-[#101E35] dark:text-[#A9BCD1] dark:hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Incoming Submission Notifications & Cloud CSV Buffer */}
       {(showNotificationsPanel || unreadCount > 0) && notifications.length > 0 && (
         <section
           aria-label="Submission notifications"
@@ -1302,7 +1677,7 @@ export function DashboardPage() {
             <div className="flex items-center gap-2">
               <BellRing className="h-4 w-4 text-[#00C8F0]" />
               <h2 className="font-display text-base font-bold text-[#101E35] dark:text-white">
-                Client Submission Notifications
+                Client Submissions &amp; Cloud CSV Inbox
               </h2>
               {unreadCount > 0 && (
                 <span className="font-mono text-xs font-semibold text-[#24517D] dark:text-[#00C8F0]">
@@ -1310,7 +1685,7 @@ export function DashboardPage() {
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-3">
               {unreadCount > 0 && (
                 <button
                   type="button"
@@ -1320,6 +1695,14 @@ export function DashboardPage() {
                   Mark all read
                 </button>
               )}
+              <button
+                type="button"
+                disabled={clearingNotifId !== null}
+                onClick={() => handleClearNotification()}
+                className="text-xs font-medium text-[#64748B] hover:text-[#E5484D] disabled:opacity-50 dark:text-[#A9BCD1] dark:hover:text-[#E5484D]"
+              >
+                {clearingNotifId === 'all' ? 'Clearing...' : 'Clear Server Buffer'}
+              </button>
               {showNotificationsPanel && (
                 <button
                   type="button"
@@ -1333,7 +1716,7 @@ export function DashboardPage() {
           </div>
 
           <div className="mt-3 divide-y divide-[#DCE6F0] dark:divide-[#263B55]">
-            {notifications.slice(0, 8).map((notif) => {
+            {notifications.slice(0, 12).map((notif) => {
               const matchedGal = galleries.find((g) => g.slug === notif.gallerySlug);
               const reviewGal: GalleryRecord = matchedGal ?? {
                 id: notif.gallerySlug,
@@ -1341,13 +1724,16 @@ export function DashboardPage() {
                 ownerEmail: notif.ownerEmail || accessState.checkedEmail,
                 studioName: notif.studioName,
                 clientName: notif.clientName,
-                driveFolderId: 'demo',
-                driveFolderUrl: '',
+                driveFolderId: notif.driveFolderId || 'demo',
+                driveFolderUrl: notif.driveFolderId
+                  ? `https://drive.google.com/drive/folders/${notif.driveFolderId}`
+                  : '',
                 targetCount: null,
                 createdAt: notif.submittedAt,
                 submittedAt: notif.submittedAt,
                 whatsappNumber: '',
               };
+              const isClearingThis = clearingNotifId === notif.id || clearingNotifId === 'all';
               return (
                 <div
                   key={notif.id}
@@ -1377,7 +1763,26 @@ export function DashboardPage() {
                       className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[10px] bg-[#101E35] px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425]"
                     >
                       <Images className="h-3.5 w-3.5" />
-                      <span>View Submitted Picks</span>
+                      <span>View Picks</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isClearingThis}
+                      onClick={() => handleDownloadNotificationCsvAndClear(notif)}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] px-3 py-1.5 text-xs font-semibold text-[#101E35] whitespace-nowrap transition-colors hover:bg-[#EAF4FA] disabled:opacity-50 dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white dark:hover:bg-[#1A2D4D]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Save CSV &amp; Clear</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isClearingThis}
+                      aria-label={`Clear ${notif.clientName} from server buffer`}
+                      onClick={() => handleClearNotification(notif.id)}
+                      className="inline-flex min-h-[36px] items-center gap-1 rounded-[10px] border border-[#DCE6F0] px-2.5 py-1.5 text-xs font-medium text-[#64748B] whitespace-nowrap transition-colors hover:border-[#E5484D]/40 hover:text-[#E5484D] disabled:opacity-50 dark:border-[#263B55] dark:text-[#A9BCD1]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Clear</span>
                     </button>
                   </div>
                 </div>
@@ -1394,6 +1799,7 @@ export function DashboardPage() {
             emails={approvedEmails}
             galleryCounts={galleryCounts}
             superAdminEmail={superAdminEmail}
+            authedFetchJson={authedFetchJson}
             onRefresh={() => loadWorkspaceData(accessState.checkedEmail, accessState.isAdmin)}
           />
         )}
@@ -2149,19 +2555,32 @@ export function DashboardPage() {
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
                   {reviewModal.selections.map((item) => {
                     const urls = resolvePhotoUrls(item.driveFileId);
+                    const isThumbBroken = Boolean(brokenReviewImages[item.driveFileId]);
                     return (
                       <article
                         key={item.driveFileId}
                         className="overflow-hidden rounded-[14px] border border-[#DCE6F0] bg-[#F5F8FC] dark:border-[#263B55] dark:bg-[#0B1425]"
                       >
-                        <img
-                          src={urls.thumbnailUrl}
-                          alt={item.filename}
-                          loading="lazy"
-                          decoding="async"
-                          className="aspect-[4/3] w-full object-cover"
-                          referrerPolicy="no-referrer"
-                        />
+                        {isThumbBroken ? (
+                          <div className="flex aspect-[4/3] w-full items-center justify-center bg-[#EAF4FA] text-[#64748B] dark:bg-[#101E35] dark:text-[#A9BCD1]">
+                            <ImageIcon className="h-6 w-6 opacity-60" />
+                          </div>
+                        ) : (
+                          <img
+                            src={urls.thumbnailUrl}
+                            alt=""
+                            loading="lazy"
+                            decoding="async"
+                            onError={() =>
+                              setBrokenReviewImages((prev) => ({
+                                ...prev,
+                                [item.driveFileId]: true,
+                              }))
+                            }
+                            className="aspect-[4/3] w-full object-cover"
+                            referrerPolicy="no-referrer"
+                          />
+                        )}
                         <div className="px-2.5 py-2">
                           <p className="truncate font-mono text-xs font-medium text-[#101E35] dark:text-white">
                             {item.filename}

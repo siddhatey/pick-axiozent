@@ -4,9 +4,11 @@ export interface SubmissionNotificationRecord {
   ownerEmail: string;
   studioName: string;
   clientName: string;
+  driveFolderId?: string;
   selectedCount: number;
   submittedAt: string;
   read: boolean;
+  csv?: string;
   selections?: Array<{
     filename: string;
     drive_file_id: string;

@@ -30,8 +30,7 @@ export function buildSelectionsCsv(rows: CsvSelectionRow[]): string {
   return [header, ...lines].join('\r\n');
 }
 
-export function downloadSelectionsCsv(slug: string, rows: CsvSelectionRow[]): void {
-  const csv = buildSelectionsCsv(rows);
+export function downloadRawCsvString(slug: string, csv: string): void {
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -43,4 +42,8 @@ export function downloadSelectionsCsv(slug: string, rows: CsvSelectionRow[]): vo
   link.click();
   document.body.removeChild(link);
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+export function downloadSelectionsCsv(slug: string, rows: CsvSelectionRow[]): void {
+  downloadRawCsvString(slug, buildSelectionsCsv(rows));
 }

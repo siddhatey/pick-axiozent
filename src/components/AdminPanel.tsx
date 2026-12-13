@@ -18,12 +18,17 @@ import {
   upsertApprovedEmail,
 } from '../lib/wasmDb';
 import { isValidEmail } from '../lib/driveUtils';
-import { getAuthHeaders } from '../lib/authMemory';
+
+type AuthedFetchFn = <T = unknown>(
+  url: string,
+  init?: RequestInit
+) => Promise<{ ok: boolean; status: number; isJsonApi: boolean; data: T | null }>;
 
 interface AdminPanelProps {
   emails: ApprovedEmailRecord[];
   galleryCounts: Record<string, number>;
   superAdminEmail: string;
+  authedFetchJson: AuthedFetchFn;
   onRefresh: () => Promise<void>;
 }
 
@@ -31,6 +36,7 @@ export function AdminPanel({
   emails,
   galleryCounts,
   superAdminEmail,
+  authedFetchJson,
   onRefresh,
 }: AdminPanelProps) {
   const [newEmail, setNewEmail] = useState('');
@@ -63,15 +69,19 @@ export function AdminPanel({
     setBusy(true);
     try {
       await upsertApprovedEmail(normalized, newStudio.trim(), true);
-      await fetch('/api/admin/allowlist', {
+      const res = await authedFetchJson<{ error?: string }>('/api/admin/allowlist', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: normalized,
           studioName: newStudio.trim(),
           enabled: true,
         }),
-      }).catch(() => {});
+      });
+      if (res.isJsonApi && !res.ok) {
+        setErrorMsg(res.data?.error || 'Could not save studio email to server.');
+        return;
+      }
 
       setNewEmail('');
       setNewStudio('');
@@ -84,24 +94,38 @@ export function AdminPanel({
 
   const handleToggle = async (record: ApprovedEmailRecord) => {
     if (record.email === superAdminEmail) return;
+    setErrorMsg('');
     const nextEnabled = !record.enabled;
     await toggleApprovedEmail(record.email, nextEnabled);
-    await fetch(`/api/admin/allowlist/${encodeURIComponent(record.email)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-      body: JSON.stringify({ enabled: nextEnabled }),
-    }).catch(() => {});
+    const res = await authedFetchJson<{ error?: string }>(
+      `/api/admin/allowlist/${encodeURIComponent(record.email)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      }
+    );
+    if (res.isJsonApi && !res.ok) {
+      setErrorMsg(res.data?.error || `Could not update status for ${record.email}.`);
+    }
     await onRefresh();
   };
 
   const handleRemove = async (record: ApprovedEmailRecord) => {
     if (record.email === superAdminEmail) return;
+    setErrorMsg('');
     await removeApprovedEmail(record.email);
-    await fetch(`/api/admin/allowlist/${encodeURIComponent(record.email)}`, {
-      method: 'DELETE',
-      headers: { ...getAuthHeaders() },
-    }).catch(() => {});
-    setStatusMsg(`Removed ${record.email}`);
+    const res = await authedFetchJson<{ error?: string }>(
+      `/api/admin/allowlist/${encodeURIComponent(record.email)}`,
+      {
+        method: 'DELETE',
+      }
+    );
+    if (res.isJsonApi && !res.ok) {
+      setErrorMsg(res.data?.error || `Could not remove ${record.email} from server.`);
+    } else {
+      setStatusMsg(`Removed ${record.email}`);
+    }
     await onRefresh();
   };
 
@@ -131,11 +155,15 @@ export function AdminPanel({
       };
       const list = Array.isArray(parsed) ? parsed : parsed.allowlist;
       if (Array.isArray(list)) {
-        await fetch('/api/admin/allowlist/import', {
+        const res = await authedFetchJson<{ error?: string }>('/api/admin/allowlist/import', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ allowlist: list }),
-        }).catch(() => {});
+        });
+        if (res.isJsonApi && !res.ok) {
+          setErrorMsg(res.data?.error || 'Failed to sync imported allowlist to server.');
+          return;
+        }
       }
       setStatusMsg(`Imported ${count} studio email${count === 1 ? '' : 's'} into allowlist.`);
       await onRefresh();

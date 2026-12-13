@@ -61,7 +61,10 @@ export async function safeFetchJson<T = unknown>(
   init?: RequestInit
 ): Promise<{ ok: boolean; status: number; isJsonApi: boolean; data: T | null }> {
   try {
-    const res = await fetch(url, init);
+    const res = await fetch(url, {
+      cache: 'no-store',
+      ...init,
+    });
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.toLowerCase().includes('application/json')) {
       return { ok: false, status: res.status, isJsonApi: false, data: null };
@@ -216,13 +219,14 @@ export function encodeGalleryShareParam(gallery: GalleryRecord): string {
     gallery.ownerEmail && gallery.ownerEmail !== 'shared@axiozent.com'
       ? gallery.ownerEmail.trim().toLowerCase()
       : '';
+  const hasPasscode = Boolean(gallery.hasPasscode || gallery.passcodeHash);
   const compact = {
     s: gallery.studioName,
     c: gallery.clientName,
-    f: gallery.driveFolderId,
+    f: hasPasscode ? '' : gallery.driveFolderId,
     t: gallery.targetCount,
     w: gallery.whatsappNumber || '',
-    h: gallery.passcodeHash || '',
+    p: hasPasscode ? 1 : 0,
     o: owner,
   };
   const json = JSON.stringify(compact);
@@ -252,12 +256,13 @@ export function decodeGalleryShareParam(
       f?: string;
       t?: number | null;
       w?: string;
+      p?: number | boolean;
       h?: string;
       o?: string;
     };
-    if (!parsed.s || !parsed.c || !parsed.f) return null;
-    const passcodeHash =
-      typeof parsed.h === 'string' && /^[a-f0-9]{64}$/.test(parsed.h) ? parsed.h : '';
+    const hasPasscode = Boolean(parsed.p || parsed.h);
+    if (!parsed.s || !parsed.c || (!parsed.f && !hasPasscode)) return null;
+    const folderId = typeof parsed.f === 'string' && !hasPasscode ? parsed.f.slice(0, 128) : '';
     const ownerEmail =
       typeof parsed.o === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parsed.o.trim())
         ? parsed.o.trim().toLowerCase().slice(0, 160)
@@ -268,8 +273,8 @@ export function decodeGalleryShareParam(
       ownerEmail,
       studioName: String(parsed.s).slice(0, 120),
       clientName: String(parsed.c).slice(0, 160),
-      driveFolderId: String(parsed.f).slice(0, 128),
-      driveFolderUrl: `https://drive.google.com/drive/folders/${parsed.f}`,
+      driveFolderId: folderId,
+      driveFolderUrl: folderId ? `https://drive.google.com/drive/folders/${folderId}` : '',
       targetCount:
         typeof parsed.t === 'number' && Number.isFinite(parsed.t) && parsed.t > 0
           ? Math.round(parsed.t)
@@ -277,8 +282,8 @@ export function decodeGalleryShareParam(
       createdAt: new Date().toISOString(),
       submittedAt: null,
       whatsappNumber: typeof parsed.w === 'string' ? parsed.w.slice(0, 20) : '',
-      passcodeHash,
-      hasPasscode: Boolean(passcodeHash),
+      passcodeHash: '',
+      hasPasscode,
     };
   } catch {
     return null;

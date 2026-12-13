@@ -68,6 +68,63 @@ export function GalleryViewPage() {
 
   const touchStartX = useRef<number | null>(null);
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSyncPayloadRef = useRef<string | null>(null);
+  const syncNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unlockTokenRef = useRef<string>('');
+
+  const notifyDashboardChannel = useCallback((gallerySlug: string, submitted: boolean) => {
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const bc = new BroadcastChannel('axiozent_pick_sync');
+        bc.postMessage({ type: 'selections-updated', slug: gallerySlug, submitted, ts: Date.now() });
+        bc.close();
+      }
+    } catch {
+      // ignore unsupported BroadcastChannel
+    }
+  }, []);
+
+  useEffect(() => {
+    const flushPendingSync = () => {
+      const payload = pendingSyncPayloadRef.current;
+      if (!payload) return;
+      pendingSyncPayloadRef.current = null;
+      if (syncTimerRef.current) {
+        clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = null;
+      }
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (unlockTokenRef.current) {
+          headers['X-Gallery-Token'] = unlockTokenRef.current;
+        }
+        void fetch('/api/selections', {
+          method: 'POST',
+          headers,
+          body: payload,
+          keepalive: true,
+          cache: 'no-store',
+        });
+      } catch {
+        // ignore keepalive failure during unload
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingSync();
+      }
+    };
+
+    window.addEventListener('pagehide', flushPendingSync);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushPendingSync);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (syncNoticeTimerRef.current) clearTimeout(syncNoticeTimerRef.current);
+      flushPendingSync();
+    };
+  }, []);
 
   useEffect(() => {
     const onScroll = () => {
@@ -85,6 +142,8 @@ export function GalleryViewPage() {
       setErrorMsg('');
       setSubmittedScreen(false);
       setUnlocked(false);
+      unlockTokenRef.current = '';
+      setSelectedMap({});
       setPasscodeInput('');
       setPasscodeError('');
       setPhotos([]);
@@ -115,10 +174,15 @@ export function GalleryViewPage() {
         const hasPass = Boolean(srvGal.hasPasscode);
         gal = {
           ...srvGal,
+          ownerEmail:
+            srvGal.ownerEmail ||
+            localGal?.ownerEmail ||
+            decodedShare?.ownerEmail ||
+            '',
+          driveFolderId: srvGal.driveFolderId || localGal?.driveFolderId || '',
+          driveFolderUrl: srvGal.driveFolderUrl || localGal?.driveFolderUrl || '',
           whatsappNumber: srvGal.whatsappNumber || '',
-          passcodeHash: hasPass
-            ? localGal?.passcodeHash || decodedShare?.passcodeHash || ''
-            : '',
+          passcodeHash: hasPass ? localGal?.passcodeHash || '' : '',
           hasPasscode: hasPass,
         };
         await saveGallery(gal);
@@ -126,7 +190,13 @@ export function GalleryViewPage() {
           serverSelections = res.data.selections;
         }
       } else if (decodedShare) {
-        gal = decodedShare;
+        gal = {
+          ...decodedShare,
+          driveFolderId: decodedShare.driveFolderId || localGal?.driveFolderId || '',
+          driveFolderUrl: decodedShare.driveFolderUrl || localGal?.driveFolderUrl || '',
+          passcodeHash: localGal?.passcodeHash || '',
+          hasPasscode: Boolean(decodedShare.hasPasscode || localGal?.hasPasscode || localGal?.passcodeHash),
+        };
         await saveGallery(gal);
       }
 
@@ -142,10 +212,21 @@ export function GalleryViewPage() {
         return;
       }
 
-      if (!sharedParam && gal && (gal.passcodeHash || !gal.hasPasscode)) {
+      const requiresPasscode = Boolean(gal.hasPasscode || gal.passcodeHash);
+      if (!sharedParam && !requiresPasscode && gal.driveFolderId) {
         const shareToken = encodeGalleryShareParam(gal);
         const nextUrl = `${window.location.pathname}?d=${shareToken}`;
         window.history.replaceState(null, '', nextUrl);
+      }
+
+      if (requiresPasscode) {
+        if (active) {
+          setGallery(gal);
+          setSelectedMap({});
+          setUnlocked(false);
+          setLoading(false);
+        }
+        return;
       }
 
       const localSelections = await getSelections(slug);
@@ -157,17 +238,6 @@ export function GalleryViewPage() {
       const map: Record<string, { filename: string; selectedAt: string }> = {};
       for (const s of finalSelections) {
         map[s.driveFileId] = { filename: s.filename, selectedAt: s.selectedAt };
-      }
-
-      const requiresPasscode = Boolean(gal.hasPasscode || gal.passcodeHash);
-      if (requiresPasscode) {
-        if (active) {
-          setGallery(gal);
-          setSelectedMap(map);
-          setUnlocked(false);
-          setLoading(false);
-        }
-        return;
       }
 
       const driveRes = await fetchDriveFilesClient(gal.driveFolderId);
@@ -216,41 +286,66 @@ export function GalleryViewPage() {
       nextMap: Record<string, { filename: string; selectedAt: string }>
     ) => {
       if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+      if (syncNoticeTimerRef.current) clearTimeout(syncNoticeTimerRef.current);
       setSyncNotice('Saving...');
+
+      const rows = Object.entries(nextMap).map(([driveId, info]) => ({
+        filename: info.filename,
+        drive_file_id: driveId,
+        selected_at: info.selectedAt,
+      }));
+      const ownerEmail =
+        galSnapshot.ownerEmail && galSnapshot.ownerEmail !== 'shared@axiozent.com'
+          ? galSnapshot.ownerEmail
+          : undefined;
+      const bodyStr = JSON.stringify({
+        slug: galSnapshot.slug,
+        studioName: galSnapshot.studioName,
+        clientName: galSnapshot.clientName,
+        ownerEmail,
+        driveFolderId: galSnapshot.driveFolderId,
+        targetCount: galSnapshot.targetCount,
+        selections: rows,
+        submitted: false,
+      });
+      pendingSyncPayloadRef.current = bodyStr;
+      notifyDashboardChannel(galSnapshot.slug, false);
+
       syncTimerRef.current = setTimeout(async () => {
-        const rows = Object.entries(nextMap).map(([driveId, info]) => ({
-          filename: info.filename,
-          drive_file_id: driveId,
-          selected_at: info.selectedAt,
-        }));
-        const ownerEmail =
-          galSnapshot.ownerEmail && galSnapshot.ownerEmail !== 'shared@axiozent.com'
-            ? galSnapshot.ownerEmail
-            : undefined;
+        pendingSyncPayloadRef.current = null;
         try {
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (unlockTokenRef.current) {
+            headers['X-Gallery-Token'] = unlockTokenRef.current;
+          }
           const res = await safeFetchJson('/api/selections', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              slug: galSnapshot.slug,
-              studioName: galSnapshot.studioName,
-              clientName: galSnapshot.clientName,
-              ownerEmail,
-              driveFolderId: galSnapshot.driveFolderId,
-              targetCount: galSnapshot.targetCount,
-              selections: rows,
-              submitted: false,
-            }),
+            headers,
+            body: bodyStr,
           });
+          if (res.status === 401) {
+            unlockTokenRef.current = '';
+            setUnlocked(false);
+            setSelectedMap({});
+            setPhotos([]);
+            setPasscodeError(
+              'Your gallery session expired or the password was updated. Enter the password to continue.'
+            );
+            setSyncNotice('');
+            return;
+          }
+          if (res.ok) {
+            notifyDashboardChannel(galSnapshot.slug, false);
+          }
           setSyncNotice(res.ok ? 'Saved' : 'Saved locally');
-          setTimeout(() => setSyncNotice(''), 1500);
+          syncNoticeTimerRef.current = setTimeout(() => setSyncNotice(''), 1200);
         } catch {
           setSyncNotice('Saved locally');
-          setTimeout(() => setSyncNotice(''), 1500);
+          syncNoticeTimerRef.current = setTimeout(() => setSyncNotice(''), 1200);
         }
-      }, 650);
+      }, 200);
     },
-    []
+    [notifyDashboardChannel]
   );
 
   const handleTogglePhoto = useCallback(
@@ -307,6 +402,7 @@ export function GalleryViewPage() {
       clearTimeout(syncTimerRef.current);
       syncTimerRef.current = null;
     }
+    pendingSyncPayloadRef.current = null;
     setSubmitting(true);
     setSubmitError('');
     try {
@@ -324,6 +420,11 @@ export function GalleryViewPage() {
       await replaceSelections(gallery.slug, rows);
       await markGallerySubmitted(gallery.slug, now);
 
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (unlockTokenRef.current) {
+        headers['X-Gallery-Token'] = unlockTokenRef.current;
+      }
+
       const submitRes = await safeFetchJson<{
         ok?: boolean;
         count?: number;
@@ -331,7 +432,7 @@ export function GalleryViewPage() {
         error?: string;
       }>('/api/selections', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           slug: gallery.slug,
           studioName: gallery.studioName,
@@ -344,6 +445,17 @@ export function GalleryViewPage() {
         }),
       });
 
+      if (submitRes.status === 401) {
+        unlockTokenRef.current = '';
+        setUnlocked(false);
+        setSelectedMap({});
+        setPhotos([]);
+        setPasscodeError(
+          'Your gallery session expired or the password was updated. Enter the password to continue.'
+        );
+        return;
+      }
+
       if (!submitRes.isJsonApi || !submitRes.ok || !submitRes.data?.ok) {
         setSubmitError(
           submitRes.data?.error ||
@@ -354,6 +466,7 @@ export function GalleryViewPage() {
 
       const confirmedAt = submitRes.data.submittedAt || now;
       await markGallerySubmitted(gallery.slug, confirmedAt);
+      notifyDashboardChannel(gallery.slug, true);
       setGallery((g) => (g ? { ...g, submittedAt: confirmedAt } : g));
       setSubmittedScreen(true);
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -380,20 +493,60 @@ export function GalleryViewPage() {
 
     try {
       let valid = false;
-      const verifyRes = await safeFetchJson<{ valid?: boolean; error?: string }>(
-        `/api/galleries/${encodeURIComponent(gallery.slug)}/verify-passcode`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ passcode: trimmed }),
-        }
-      );
+      let nextGallery = gallery;
+      let serverSelections: Array<{
+        filename: string;
+        drive_file_id: string;
+        selected_at: string;
+      }> = [];
+
+      const verifyRes = await safeFetchJson<{
+        valid?: boolean;
+        unlockToken?: string;
+        gallery?: GalleryRecord;
+        selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+        error?: string;
+      }>(`/api/galleries/${encodeURIComponent(gallery.slug)}/verify-passcode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: trimmed }),
+      });
+
+      if (verifyRes.status === 429) {
+        setPasscodeError(
+          verifyRes.data?.error ||
+            'Too many incorrect password attempts. Please try again in 15 minutes.'
+        );
+        return;
+      }
 
       if (verifyRes.isJsonApi && verifyRes.ok && verifyRes.data) {
         valid = Boolean(verifyRes.data.valid);
-      } else if (gallery.passcodeHash) {
+        if (valid) {
+          unlockTokenRef.current = verifyRes.data.unlockToken || '';
+          if (verifyRes.data.gallery) {
+            nextGallery = {
+              ...gallery,
+              ...verifyRes.data.gallery,
+              whatsappNumber: verifyRes.data.gallery.whatsappNumber || '',
+              passcodeHash: gallery.passcodeHash || '',
+              hasPasscode: Boolean(verifyRes.data.gallery.hasPasscode ?? gallery.hasPasscode),
+            };
+            await saveGallery(nextGallery);
+          }
+          if (Array.isArray(verifyRes.data.selections)) {
+            serverSelections = verifyRes.data.selections;
+          }
+        }
+      } else if (!verifyRes.isJsonApi && gallery.passcodeHash && gallery.driveFolderId) {
         const candidateHash = await hashGalleryPasscode(gallery.slug, trimmed);
         valid = candidateHash === gallery.passcodeHash;
+      } else {
+        setPasscodeError(
+          verifyRes.data?.error ||
+            'Unable to verify gallery password with server. Check your connection and try again.'
+        );
+        return;
       }
 
       if (!valid) {
@@ -401,13 +554,33 @@ export function GalleryViewPage() {
         return;
       }
 
-      const driveRes = await fetchDriveFilesClient(gallery.driveFolderId);
+      const localSelections = await getSelections(nextGallery.slug);
+      if (serverSelections.length > 0 && (localSelections.length === 0 || serverSelections.length >= localSelections.length)) {
+        await replaceSelections(nextGallery.slug, serverSelections);
+      }
+      const effectiveSelections = await getSelections(nextGallery.slug);
+      const map: Record<string, { filename: string; selectedAt: string }> = {};
+      for (const s of effectiveSelections) {
+        map[s.driveFileId] = { filename: s.filename, selectedAt: s.selectedAt };
+      }
+
+      if (!nextGallery.driveFolderId) {
+        setErrorMsg('Gallery folder details could not be loaded. Please request a fresh link.');
+        setUnlocked(true);
+        return;
+      }
+
+      const driveRes = await fetchDriveFilesClient(nextGallery.driveFolderId);
       if (!driveRes.ok) {
+        setGallery(nextGallery);
+        setSelectedMap(map);
         setErrorMsg(driveRes.error || 'Could not load photos from Google Drive folder.');
         setUnlocked(true);
         return;
       }
 
+      setGallery(nextGallery);
+      setSelectedMap(map);
       setPhotos(driveRes.files || []);
       setPasscodeInput('');
       setUnlocked(true);
@@ -571,23 +744,35 @@ export function GalleryViewPage() {
                 Submitted Selection Preview ({selectedEntries.length})
               </p>
               <div className="mt-2.5 grid grid-cols-3 gap-2 sm:grid-cols-4">
-                {previewItems.map((item) => (
-                  <div
-                    key={item.driveFileId}
-                    className="overflow-hidden rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] dark:border-[#263B55] dark:bg-[#0B1425]"
-                  >
-                    <img
-                      src={item.thumbnailUrl}
-                      alt={item.filename}
-                      loading="lazy"
-                      className="aspect-[4/3] w-full object-cover"
-                      referrerPolicy="no-referrer"
-                    />
-                    <p className="truncate px-1.5 py-1 font-mono text-[10px] text-[#101E35] dark:text-white">
-                      {item.filename}
-                    </p>
-                  </div>
-                ))}
+                {previewItems.map((item) => {
+                  const isPreviewBroken = Boolean(brokenImages[item.driveFileId]);
+                  return (
+                    <div
+                      key={item.driveFileId}
+                      className="overflow-hidden rounded-[10px] border border-[#DCE6F0] bg-[#F5F8FC] dark:border-[#263B55] dark:bg-[#0B1425]"
+                    >
+                      {isPreviewBroken ? (
+                        <div className="flex aspect-[4/3] w-full items-center justify-center bg-[#EAF4FA] text-[#64748B] dark:bg-[#101E35] dark:text-[#A9BCD1]">
+                          <ImageIcon className="h-5 w-5 opacity-60" />
+                        </div>
+                      ) : (
+                        <img
+                          src={item.thumbnailUrl}
+                          alt=""
+                          loading="lazy"
+                          onError={() =>
+                            setBrokenImages((prev) => ({ ...prev, [item.driveFileId]: true }))
+                          }
+                          className="aspect-[4/3] w-full object-cover"
+                          referrerPolicy="no-referrer"
+                        />
+                      )}
+                      <p className="truncate px-1.5 py-1 font-mono text-[10px] text-[#101E35] dark:text-white">
+                        {item.filename}
+                      </p>
+                    </div>
+                  );
+                })}
               </div>
               {selectedEntries.length > previewItems.length && (
                 <p className="mt-2 text-center font-mono text-[11px] text-[#64748B] dark:text-[#A9BCD1]">

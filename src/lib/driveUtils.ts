@@ -33,7 +33,13 @@ export function slugify(text: string): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 56);
-  const suffix = Math.random().toString(36).slice(2, 8);
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  let suffix = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    suffix += chars[bytes[i] % chars.length];
+  }
   return base ? `${base}-${suffix}` : `gallery-${suffix}`;
 }
 

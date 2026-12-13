@@ -125,7 +125,8 @@ function createSchema(db: Database) {
       created_at TEXT NOT NULL,
       submitted_at TEXT,
       whatsapp_number TEXT NOT NULL DEFAULT '',
-      passcode_hash TEXT NOT NULL DEFAULT ''
+      passcode_hash TEXT NOT NULL DEFAULT '',
+      has_passcode INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS selections (
@@ -142,6 +143,16 @@ function createSchema(db: Database) {
     db.run(`ALTER TABLE galleries ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''`);
   } catch {
     // Column already exists
+  }
+  try {
+    db.run(`ALTER TABLE galleries ADD COLUMN has_passcode INTEGER NOT NULL DEFAULT 0`);
+  } catch {
+    // Column already exists
+  }
+  try {
+    db.run(`UPDATE galleries SET has_passcode = 1 WHERE passcode_hash != '' AND has_passcode = 0`);
+  } catch {
+    // ignore
   }
 }
 
@@ -196,19 +207,14 @@ async function persistDb(db: Database) {
 }
 
 export async function getSuperAdminEmail(): Promise<string> {
-  try {
-    const res = await fetch('/api/config');
-    const ct = res.headers.get('content-type') || '';
-    if (res.ok && ct.toLowerCase().includes('application/json')) {
-      const data = (await res.json()) as { superAdminEmail?: string };
-      if (data.superAdminEmail) {
-        activeSuperAdminEmail = data.superAdminEmail.trim().toLowerCase();
-      }
-    }
-  } catch {
-    // Keep fallback
-  }
   return activeSuperAdminEmail;
+}
+
+export function setActiveSuperAdminEmail(email: string): void {
+  const normalized = email.trim().toLowerCase();
+  if (normalized) {
+    activeSuperAdminEmail = normalized;
+  }
 }
 
 export async function getWasmDb(): Promise<Database> {
@@ -437,6 +443,7 @@ export async function listGalleries(ownerEmail?: string): Promise<GalleryRecord[
       submitted_at: string | null;
       whatsapp_number: string;
       passcode_hash: string;
+      has_passcode?: number;
       selection_count: number;
     };
     rows.push({
@@ -452,7 +459,7 @@ export async function listGalleries(ownerEmail?: string): Promise<GalleryRecord[
       submittedAt: r.submitted_at,
       whatsappNumber: r.whatsapp_number || '',
       passcodeHash: r.passcode_hash || '',
-      hasPasscode: Boolean(r.passcode_hash),
+      hasPasscode: Boolean(r.has_passcode || r.passcode_hash),
       selectionCount: Number(r.selection_count || 0),
     });
   }
@@ -481,6 +488,7 @@ export async function getGalleryBySlug(slug: string): Promise<GalleryRecord | nu
     submitted_at: string | null;
     whatsapp_number: string;
     passcode_hash: string;
+    has_passcode?: number;
   };
   stmt.free();
   return {
@@ -496,26 +504,33 @@ export async function getGalleryBySlug(slug: string): Promise<GalleryRecord | nu
     submittedAt: r.submitted_at,
     whatsappNumber: r.whatsapp_number || '',
     passcodeHash: r.passcode_hash || '',
-    hasPasscode: Boolean(r.passcode_hash),
+    hasPasscode: Boolean(r.has_passcode || r.passcode_hash),
   };
 }
 
 export async function saveGallery(gallery: GalleryRecord): Promise<void> {
   const db = await getWasmDb();
+  const hasPasscodeFlag = gallery.hasPasscode || Boolean(gallery.passcodeHash) ? 1 : 0;
   db.run(
     `INSERT INTO galleries (
       id, slug, owner_email, studio_name, client_name,
-      drive_folder_id, drive_folder_url, target_count, created_at, submitted_at, whatsapp_number, passcode_hash
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      drive_folder_id, drive_folder_url, target_count, created_at, submitted_at, whatsapp_number, passcode_hash, has_passcode
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(slug) DO UPDATE SET
+      owner_email = CASE WHEN excluded.owner_email != '' THEN excluded.owner_email ELSE galleries.owner_email END,
       studio_name = excluded.studio_name,
       client_name = excluded.client_name,
-      drive_folder_id = excluded.drive_folder_id,
-      drive_folder_url = excluded.drive_folder_url,
+      drive_folder_id = CASE WHEN excluded.drive_folder_id != '' THEN excluded.drive_folder_id ELSE galleries.drive_folder_id END,
+      drive_folder_url = CASE WHEN excluded.drive_folder_url != '' THEN excluded.drive_folder_url ELSE galleries.drive_folder_url END,
       target_count = excluded.target_count,
       submitted_at = COALESCE(excluded.submitted_at, galleries.submitted_at),
       whatsapp_number = excluded.whatsapp_number,
-      passcode_hash = excluded.passcode_hash`,
+      has_passcode = excluded.has_passcode,
+      passcode_hash = CASE
+        WHEN excluded.has_passcode = 0 THEN ''
+        WHEN excluded.passcode_hash != '' THEN excluded.passcode_hash
+        ELSE galleries.passcode_hash
+      END`,
     [
       gallery.id,
       gallery.slug,
@@ -529,6 +544,7 @@ export async function saveGallery(gallery: GalleryRecord): Promise<void> {
       gallery.submittedAt,
       gallery.whatsappNumber || '',
       gallery.passcodeHash || '',
+      hasPasscodeFlag,
     ]
   );
   await persistDb(db);
