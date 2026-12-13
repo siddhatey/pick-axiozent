@@ -212,6 +212,10 @@ export async function fetchDriveFilesClient(
 }
 
 export function encodeGalleryShareParam(gallery: GalleryRecord): string {
+  const owner =
+    gallery.ownerEmail && gallery.ownerEmail !== 'shared@axiozent.com'
+      ? gallery.ownerEmail.trim().toLowerCase()
+      : '';
   const compact = {
     s: gallery.studioName,
     c: gallery.clientName,
@@ -219,6 +223,7 @@ export function encodeGalleryShareParam(gallery: GalleryRecord): string {
     t: gallery.targetCount,
     w: gallery.whatsappNumber || '',
     h: gallery.passcodeHash || '',
+    o: owner,
   };
   const json = JSON.stringify(compact);
   const bytes = new TextEncoder().encode(json);
@@ -248,14 +253,19 @@ export function decodeGalleryShareParam(
       t?: number | null;
       w?: string;
       h?: string;
+      o?: string;
     };
     if (!parsed.s || !parsed.c || !parsed.f) return null;
     const passcodeHash =
       typeof parsed.h === 'string' && /^[a-f0-9]{64}$/.test(parsed.h) ? parsed.h : '';
+    const ownerEmail =
+      typeof parsed.o === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parsed.o.trim())
+        ? parsed.o.trim().toLowerCase().slice(0, 160)
+        : 'shared@axiozent.com';
     return {
       id: `shared_${slug}`,
       slug,
-      ownerEmail: 'shared@axiozent.com',
+      ownerEmail,
       studioName: String(parsed.s).slice(0, 120),
       clientName: String(parsed.c).slice(0, 160),
       driveFolderId: String(parsed.f).slice(0, 128),

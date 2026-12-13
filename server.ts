@@ -10,10 +10,35 @@ const PORT = 3000;
 const ROOT_DIR = process.cwd();
 const DATA_DIR = path.resolve(ROOT_DIR, 'data');
 const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
+const SECRET_PATH = path.resolve(DATA_DIR, '.session_secret');
 const SUPER_ADMIN_EMAIL = (process.env.SUPER_ADMIN_EMAIL || 'photoatsiddhimovies@gmail.com')
   .trim()
   .toLowerCase();
-const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+
+function getOrCreateSessionSecret(): string {
+  if (process.env.SESSION_SECRET?.trim()) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    if (fs.existsSync(SECRET_PATH)) {
+      const existing = fs.readFileSync(SECRET_PATH, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(SECRET_PATH, generated, { encoding: 'utf8', mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto
+      .createHash('sha256')
+      .update(`axz-local-secret-v1:${SUPER_ADMIN_EMAIL}:${ROOT_DIR}`)
+      .digest('hex');
+  }
+}
+
+const SESSION_SECRET = getOrCreateSessionSecret();
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 
 interface ServerAllowlistEntry {
@@ -847,6 +872,9 @@ async function startServer() {
       submitted?: unknown;
       studioName?: unknown;
       clientName?: unknown;
+      ownerEmail?: unknown;
+      driveFolderId?: unknown;
+      targetCount?: unknown;
     };
 
     if (!body || !isValidSlug(body.slug) || !Array.isArray(body.selections)) {
@@ -883,15 +911,49 @@ async function startServer() {
     store.selections[body.slug] = sanitized;
     const now = new Date().toISOString();
 
+    let gal = store.galleries[body.slug];
+    const requestedOwner = isValidEmailAddress(body.ownerEmail)
+      ? body.ownerEmail.trim().toLowerCase()
+      : '';
+    const allowlistedOwner =
+      requestedOwner && store.allowlist[requestedOwner]?.enabled ? requestedOwner : '';
+
+    if (!gal && allowlistedOwner) {
+      const folderId = isValidFolderId(body.driveFolderId) ? body.driveFolderId : 'demo';
+      gal = {
+        id: `gal_recovered_${Date.now()}`,
+        slug: body.slug,
+        ownerEmail: allowlistedOwner,
+        studioName:
+          typeof body.studioName === 'string' && body.studioName.trim()
+            ? body.studioName.trim().slice(0, 120)
+            : store.allowlist[allowlistedOwner]?.studioName || 'Studio',
+        clientName:
+          typeof body.clientName === 'string' && body.clientName.trim()
+            ? body.clientName.trim().slice(0, 160)
+            : body.slug,
+        driveFolderId: folderId,
+        driveFolderUrl: `https://drive.google.com/drive/folders/${folderId}`,
+        targetCount:
+          typeof body.targetCount === 'number' && Number.isFinite(body.targetCount) && body.targetCount > 0
+            ? Math.min(Math.round(body.targetCount), 10000)
+            : null,
+        createdAt: now,
+        submittedAt: body.submitted === true ? now : null,
+        whatsappNumber: '',
+      };
+      store.galleries[body.slug] = gal;
+    }
+
     if (body.submitted === true) {
-      const gal = store.galleries[body.slug];
       if (gal) {
         gal.submittedAt = now;
       }
+      const resolvedOwner = gal?.ownerEmail || allowlistedOwner || '';
       const notification: SubmissionNotification = {
         id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         gallerySlug: body.slug,
-        ownerEmail: gal?.ownerEmail || '',
+        ownerEmail: resolvedOwner,
         studioName:
           gal?.studioName ||
           (typeof body.studioName === 'string' ? body.studioName.trim().slice(0, 120) : 'Studio'),

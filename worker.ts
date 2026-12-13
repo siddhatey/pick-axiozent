@@ -82,19 +82,43 @@ const SAMPLE_ASSETS = [
   '/src/assets/images/hero_studio_culling_1797083684236.jpg',
 ];
 
-let fallbackSecret = '';
+const KV_SECRET_KEY = 'axz_session_secret_v1';
+let cachedSessionSecret = '';
 const memoryStoreCache: { data: StoreState | null } = { data: null };
 
-function getSessionSecret(env: WorkerEnv): string {
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function getSessionSecret(env: WorkerEnv): Promise<string> {
   if (env.SESSION_SECRET && env.SESSION_SECRET.trim()) {
     return env.SESSION_SECRET.trim();
   }
-  if (!fallbackSecret) {
-    const buf = new Uint8Array(32);
-    crypto.getRandomValues(buf);
-    fallbackSecret = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+  if (cachedSessionSecret) {
+    return cachedSessionSecret;
   }
-  return fallbackSecret;
+  if (env.AXIOZENT_KV) {
+    try {
+      const existing = await env.AXIOZENT_KV.get(KV_SECRET_KEY);
+      if (existing && existing.length >= 32) {
+        cachedSessionSecret = existing;
+        return existing;
+      }
+      const buf = new Uint8Array(32);
+      crypto.getRandomValues(buf);
+      const generated = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+      await env.AXIOZENT_KV.put(KV_SECRET_KEY, generated);
+      cachedSessionSecret = generated;
+      return generated;
+    } catch {
+      // fall through to deterministic cross-isolate secret
+    }
+  }
+  cachedSessionSecret = await sha256Hex(
+    `axz-worker-session-v1:${getSuperAdminEmail(env)}:${env.GOOGLE_DRIVE_API_KEY || ''}`
+  );
+  return cachedSessionSecret;
 }
 
 function getSuperAdminEmail(env: WorkerEnv): string {
@@ -500,7 +524,7 @@ async function authenticateRequest(
   const header = request.headers.get('authorization') || '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
   if (!token) return null;
-  const payload = await verifyToken(token, getSessionSecret(env));
+  const payload = await verifyToken(token, await getSessionSecret(env));
   if (!payload) return null;
   const entry = store.allowlist[payload.email];
   if (!entry || !entry.enabled) return null;
@@ -647,7 +671,7 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
 
     const token = await signToken(
       { email, isAdmin, exp: Date.now() + TOKEN_TTL_MS },
-      getSessionSecret(env)
+      await getSessionSecret(env)
     );
     return jsonResponse({
       approved: true,
@@ -1064,6 +1088,9 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       submitted?: unknown;
       studioName?: unknown;
       clientName?: unknown;
+      ownerEmail?: unknown;
+      driveFolderId?: unknown;
+      targetCount?: unknown;
     } | null;
 
     if (!body || !isValidSlug(body.slug) || !Array.isArray(body.selections)) {
@@ -1096,14 +1123,47 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
     const store = await loadStore(env);
     await saveGallerySelections(env, store, body.slug, sanitized);
     const now = new Date().toISOString();
-    const gal = await loadGallery(env, store, body.slug);
+    let gal = await loadGallery(env, store, body.slug);
+
+    const requestedOwner = isValidEmail(body.ownerEmail)
+      ? body.ownerEmail.trim().toLowerCase()
+      : '';
+    const allowlistedOwner =
+      requestedOwner && store.allowlist[requestedOwner]?.enabled ? requestedOwner : '';
+
+    if (!gal && allowlistedOwner) {
+      const folderId = isValidFolderId(body.driveFolderId) ? body.driveFolderId : 'demo';
+      gal = {
+        id: `gal_recovered_${Date.now()}`,
+        slug: body.slug,
+        ownerEmail: allowlistedOwner,
+        studioName:
+          typeof body.studioName === 'string' && body.studioName.trim()
+            ? body.studioName.trim().slice(0, 120)
+            : store.allowlist[allowlistedOwner]?.studioName || 'Studio',
+        clientName:
+          typeof body.clientName === 'string' && body.clientName.trim()
+            ? body.clientName.trim().slice(0, 160)
+            : body.slug,
+        driveFolderId: folderId,
+        driveFolderUrl: `https://drive.google.com/drive/folders/${folderId}`,
+        targetCount:
+          typeof body.targetCount === 'number' && Number.isFinite(body.targetCount) && body.targetCount > 0
+            ? Math.min(Math.round(body.targetCount), 10000)
+            : null,
+        createdAt: now,
+        submittedAt: body.submitted === true ? now : null,
+        whatsappNumber: '',
+      };
+      await saveGalleryIsolated(env, store, gal);
+    }
 
     if (body.submitted === true) {
       if (gal) {
         gal.submittedAt = now;
         await saveGalleryIsolated(env, store, gal);
       }
-      const ownerEmail = (gal?.ownerEmail || '').trim().toLowerCase();
+      const ownerEmail = (gal?.ownerEmail || allowlistedOwner || '').trim().toLowerCase();
       const notification: SubmissionNotification = {
         id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         gallerySlug: body.slug,

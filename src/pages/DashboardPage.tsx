@@ -140,16 +140,21 @@ export function DashboardPage() {
   const [approvedEmails, setApprovedEmails] = useState<ApprovedEmailRecord[]>([]);
   const [galleryCounts, setGalleryCounts] = useState<Record<string, number>>({});
 
-  // Backup & export feedback state
   const [backupNotice, setBackupNotice] = useState('');
   const [csvNotice, setCsvNotice] = useState('');
+  const [refreshingWorkspace, setRefreshingWorkspace] = useState(false);
   const [zipProgress, setZipProgress] = useState<{
     slug: string;
     completed: number;
     total: number;
   } | null>(null);
+  const galleriesRef = useRef<GalleryRecord[]>([]);
   const sqliteInputRef = useRef<HTMLInputElement | null>(null);
   const jsonInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    galleriesRef.current = galleries;
+  }, [galleries]);
 
   const extractedFolderId = useMemo(() => extractDriveFolderId(driveUrl), [driveUrl]);
 
@@ -167,15 +172,65 @@ export function DashboardPage() {
     });
   }, [galleries, galleryFilter, gallerySearch]);
 
+  const authedFetchJson = useCallback(
+    async <T = unknown,>(
+      url: string,
+      init?: RequestInit,
+      emailOverride?: string
+    ): Promise<{ ok: boolean; status: number; isJsonApi: boolean; data: T | null }> => {
+      const first = await safeFetchJson<T>(url, {
+        ...init,
+        headers: {
+          ...(init?.headers || {}),
+          ...getAuthHeaders(),
+        },
+      });
+      if (first.status !== 401) {
+        return first;
+      }
+
+      const activeEmail = (
+        emailOverride ||
+        accessState?.checkedEmail ||
+        signedInEmail ||
+        ''
+      )
+        .trim()
+        .toLowerCase();
+      if (!activeEmail) return first;
+
+      const refreshRes = await safeFetchJson<{
+        approved?: boolean;
+        token?: string;
+      }>('/api/auth/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: activeEmail }),
+      });
+
+      if (!refreshRes.isJsonApi || !refreshRes.ok || !refreshRes.data?.approved || !refreshRes.data?.token) {
+        return first;
+      }
+
+      setInMemorySession(activeEmail, refreshRes.data.token);
+      return safeFetchJson<T>(url, {
+        ...init,
+        headers: {
+          ...(init?.headers || {}),
+          Authorization: `Bearer ${refreshRes.data.token}`,
+        },
+      });
+    },
+    [accessState?.checkedEmail, signedInEmail]
+  );
+
   const loadNotifications = useCallback(
     async (slugList: string[], notifyNew: boolean) => {
       const slugsParam = slugList.slice(0, 100).join(',');
-      const res = await safeFetchJson<{
+      const res = await authedFetchJson<{
         notifications?: SubmissionNotificationRecord[];
         unreadCount?: number;
-      }>(`/api/notifications?slugs=${encodeURIComponent(slugsParam)}`, {
-        headers: { ...getAuthHeaders() },
-      });
+      }>(`/api/notifications?slugs=${encodeURIComponent(slugsParam)}`);
       if (!res.isJsonApi || !res.ok || !res.data) return;
 
       const list = Array.isArray(res.data.notifications) ? res.data.notifications : [];
@@ -184,146 +239,218 @@ export function DashboardPage() {
       setUnreadCount(unread);
       updatePwaBadge(unread);
 
+      const currentGalleries = galleriesRef.current;
+      const currentMap = new Map(currentGalleries.map((g) => [g.slug, g]));
+      let needsGallerySync = false;
+
       if (knownNotifIdsRef.current === null) {
         knownNotifIdsRef.current = new Set(list.map((n) => n.id));
-      } else {
-        let sawNew = false;
         for (const item of list) {
-          if (!knownNotifIdsRef.current.has(item.id)) {
+          const existingGal = currentMap.get(item.gallerySlug);
+          if (
+            !existingGal ||
+            !existingGal.submittedAt ||
+            (existingGal.selectionCount ?? 0) !== item.selectedCount
+          ) {
+            needsGallerySync = true;
+            break;
+          }
+        }
+      } else {
+        for (const item of list) {
+          const isNew = !knownNotifIdsRef.current.has(item.id);
+          if (isNew) {
             knownNotifIdsRef.current.add(item.id);
-            sawNew = true;
+            needsGallerySync = true;
             if (notifyNew && !item.read) {
               void showSubmissionSystemNotification(item);
             }
-            await markGallerySubmitted(item.gallerySlug, item.submittedAt);
-            if (Array.isArray(item.selections) && item.selections.length > 0) {
-              await replaceSelections(item.gallerySlug, item.selections);
-            } else {
-              const selRes = await safeFetchJson<{
-                selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
-              }>(`/api/selections?slug=${encodeURIComponent(item.gallerySlug)}`);
-              if (
-                selRes.isJsonApi &&
-                selRes.ok &&
-                Array.isArray(selRes.data?.selections) &&
-                selRes.data.selections.length > 0
-              ) {
-                await replaceSelections(item.gallerySlug, selRes.data.selections);
+          } else {
+            const existingGal = currentMap.get(item.gallerySlug);
+            if (
+              !existingGal ||
+              !existingGal.submittedAt ||
+              (existingGal.selectionCount ?? 0) !== item.selectedCount
+            ) {
+              needsGallerySync = true;
+            }
+          }
+        }
+      }
+
+      if (needsGallerySync) {
+        const galRes = await authedFetchJson<{ galleries?: GalleryRecord[] }>('/api/galleries');
+        if (galRes.isJsonApi && galRes.ok && Array.isArray(galRes.data?.galleries)) {
+          for (const g of galRes.data.galleries) {
+            await saveGallery({
+              ...g,
+              whatsappNumber: g.whatsappNumber || '',
+            });
+          }
+        }
+
+        const latestBySlug = new Map<string, SubmissionNotificationRecord>();
+        for (const item of list) {
+          if (!latestBySlug.has(item.gallerySlug)) {
+            latestBySlug.set(item.gallerySlug, item);
+          }
+        }
+
+        for (const [slug, item] of latestBySlug.entries()) {
+          await markGallerySubmitted(slug, item.submittedAt);
+          const selRes = await safeFetchJson<{
+            selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+          }>(`/api/selections?slug=${encodeURIComponent(slug)}`);
+          if (
+            selRes.isJsonApi &&
+            selRes.ok &&
+            Array.isArray(selRes.data?.selections) &&
+            selRes.data.selections.length > 0
+          ) {
+            await replaceSelections(slug, selRes.data.selections);
+          } else if (Array.isArray(item.selections) && item.selections.length > 0) {
+            await replaceSelections(slug, item.selections);
+          }
+        }
+
+        const refreshed = await listGalleries(
+          accessState?.isAdmin ? undefined : accessState?.checkedEmail
+        );
+        setGalleries(refreshed);
+      }
+    },
+    [accessState, authedFetchJson]
+  );
+
+  const loadWorkspaceData = useCallback(
+    async (email: string, isAdmin: boolean) => {
+      const profile = await getStudioProfile(email);
+      setStudioName(profile.studioName || '');
+
+      const serverGalRes = await authedFetchJson<{ galleries?: GalleryRecord[] }>(
+        '/api/galleries',
+        undefined,
+        email
+      );
+      const serverSlugs = new Set<string>();
+      if (serverGalRes.isJsonApi && serverGalRes.ok && serverGalRes.data?.galleries) {
+        for (const g of serverGalRes.data.galleries) {
+          serverSlugs.add(g.slug);
+          await saveGallery({
+            ...g,
+            whatsappNumber: g.whatsappNumber || '',
+          });
+        }
+      }
+
+      const localBeforePush = await listGalleries(isAdmin ? undefined : email);
+      if (serverGalRes.isJsonApi && serverGalRes.ok) {
+        for (const localGal of localBeforePush) {
+          if (!serverSlugs.has(localGal.slug) && localGal.slug !== 'demo-editorial-wedding') {
+            await authedFetchJson(
+              '/api/galleries',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(localGal),
+              },
+              email
+            );
+          }
+        }
+      }
+
+      const allSlugsToSync = new Set<string>([
+        ...Array.from(serverSlugs),
+        ...localBeforePush.map((g) => g.slug),
+      ]);
+      for (const slug of allSlugsToSync) {
+        const selRes = await safeFetchJson<{
+          selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+          submittedAt?: string | null;
+        }>(`/api/selections?slug=${encodeURIComponent(slug)}`);
+        if (selRes.isJsonApi && selRes.ok && selRes.data) {
+          if (Array.isArray(selRes.data.selections) && selRes.data.selections.length > 0) {
+            await replaceSelections(slug, selRes.data.selections);
+          }
+          if (selRes.data.submittedAt) {
+            await markGallerySubmitted(slug, selRes.data.submittedAt);
+          }
+        }
+      }
+
+      const list = await listGalleries(isAdmin ? undefined : email);
+      setGalleries(list);
+
+      const slugList = list.map((g) => g.slug);
+      const notifRes = await authedFetchJson<{
+        notifications?: SubmissionNotificationRecord[];
+        unreadCount?: number;
+      }>(
+        `/api/notifications?slugs=${encodeURIComponent(slugList.slice(0, 100).join(','))}`,
+        undefined,
+        email
+      );
+      if (notifRes.isJsonApi && notifRes.ok && notifRes.data) {
+        const nList = Array.isArray(notifRes.data.notifications) ? notifRes.data.notifications : [];
+        const unread = typeof notifRes.data.unreadCount === 'number' ? notifRes.data.unreadCount : 0;
+        const seenNotifSlugs = new Set<string>();
+        for (const n of nList) {
+          if (!seenNotifSlugs.has(n.gallerySlug)) {
+            seenNotifSlugs.add(n.gallerySlug);
+            await markGallerySubmitted(n.gallerySlug, n.submittedAt);
+            if (Array.isArray(n.selections) && n.selections.length > 0) {
+              const existingLocal = await getSelections(n.gallerySlug);
+              if (existingLocal.length === 0) {
+                await replaceSelections(n.gallerySlug, n.selections);
               }
             }
           }
         }
-        if (sawNew) {
-          const refreshed = await listGalleries(
-            accessState?.isAdmin ? undefined : accessState?.checkedEmail
-          );
-          setGalleries(refreshed);
-        }
+        const syncedList = await listGalleries(isAdmin ? undefined : email);
+        setGalleries(syncedList);
+        setNotifications(nList);
+        setUnreadCount(unread);
+        updatePwaBadge(unread);
+        knownNotifIdsRef.current = new Set(nList.map((n) => n.id));
       }
-    },
-    [accessState]
-  );
 
-  const loadWorkspaceData = useCallback(async (email: string, isAdmin: boolean) => {
-    const profile = await getStudioProfile(email);
-    setStudioName(profile.studioName || '');
+      if (isAdmin) {
+        let serverCounts: Record<string, number> = {};
+        const adminRes = await authedFetchJson<{
+          allowlist?: Array<{
+            email: string;
+            studioName: string;
+            enabled: boolean;
+            isAdmin: boolean;
+            createdAt: string;
+          }>;
+          galleryCounts?: Record<string, number>;
+        }>('/api/admin/allowlist', undefined, email);
 
-    const serverGalRes = await safeFetchJson<{ galleries?: GalleryRecord[] }>('/api/galleries', {
-      headers: { ...getAuthHeaders() },
-    });
-    const serverSlugs = new Set<string>();
-    if (serverGalRes.isJsonApi && serverGalRes.ok && serverGalRes.data?.galleries) {
-      for (const g of serverGalRes.data.galleries) {
-        serverSlugs.add(g.slug);
-        await saveGallery({
-          ...g,
-          whatsappNumber: g.whatsappNumber || '',
-        });
-        const selRes = await safeFetchJson<{
-          selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
-        }>(`/api/selections?slug=${encodeURIComponent(g.slug)}`);
-        if (selRes.isJsonApi && selRes.ok && Array.isArray(selRes.data?.selections) && selRes.data.selections.length > 0) {
-          await replaceSelections(g.slug, selRes.data.selections);
-        }
-      }
-    }
-
-    const list = await listGalleries(isAdmin ? undefined : email);
-    if (serverGalRes.isJsonApi && serverGalRes.ok) {
-      for (const localGal of list) {
-        if (!serverSlugs.has(localGal.slug) && localGal.slug !== 'demo-editorial-wedding') {
-          await fetch('/api/galleries', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-            body: JSON.stringify(localGal),
-          }).catch(() => {});
-        }
-      }
-    }
-    setGalleries(list);
-
-    const slugList = list.map((g) => g.slug);
-    const notifRes = await safeFetchJson<{
-      notifications?: SubmissionNotificationRecord[];
-      unreadCount?: number;
-    }>(`/api/notifications?slugs=${encodeURIComponent(slugList.slice(0, 100).join(','))}`, {
-      headers: { ...getAuthHeaders() },
-    });
-    if (notifRes.isJsonApi && notifRes.ok && notifRes.data) {
-      const nList = Array.isArray(notifRes.data.notifications) ? notifRes.data.notifications : [];
-      const unread = typeof notifRes.data.unreadCount === 'number' ? notifRes.data.unreadCount : 0;
-      for (const n of nList) {
-        if (Array.isArray(n.selections) && n.selections.length > 0) {
-          const existingLocal = await getSelections(n.gallerySlug);
-          if (existingLocal.length === 0) {
-            await replaceSelections(n.gallerySlug, n.selections);
+        if (adminRes.isJsonApi && adminRes.ok && adminRes.data) {
+          if (Array.isArray(adminRes.data.allowlist)) {
+            await replaceApprovedEmails(adminRes.data.allowlist);
+          }
+          if (adminRes.data.galleryCounts) {
+            serverCounts = adminRes.data.galleryCounts;
           }
         }
-      }
-      const syncedList = await listGalleries(isAdmin ? undefined : email);
-      setGalleries(syncedList);
-      setNotifications(nList);
-      setUnreadCount(unread);
-      updatePwaBadge(unread);
-      knownNotifIdsRef.current = new Set(nList.map((n) => n.id));
-    }
 
-    if (isAdmin) {
-      let serverCounts: Record<string, number> = {};
-      const adminRes = await safeFetchJson<{
-        allowlist?: Array<{
-          email: string;
-          studioName: string;
-          enabled: boolean;
-          isAdmin: boolean;
-          createdAt: string;
-        }>;
-        galleryCounts?: Record<string, number>;
-      }>('/api/admin/allowlist', {
-        headers: { ...getAuthHeaders() },
-      });
-
-      if (adminRes.isJsonApi && adminRes.ok && adminRes.data) {
-        if (Array.isArray(adminRes.data.allowlist)) {
-          await replaceApprovedEmails(adminRes.data.allowlist);
+        const [emails, localCounts] = await Promise.all([
+          listApprovedEmails(),
+          getGalleryCountsByEmail(),
+        ]);
+        const mergedCounts: Record<string, number> = { ...localCounts };
+        for (const [k, v] of Object.entries(serverCounts)) {
+          mergedCounts[k] = Math.max(mergedCounts[k] || 0, v);
         }
-        if (adminRes.data.galleryCounts) {
-          serverCounts = adminRes.data.galleryCounts;
-        }
+        setApprovedEmails(emails);
+        setGalleryCounts(mergedCounts);
       }
-
-      const [emails, localCounts] = await Promise.all([
-        listApprovedEmails(),
-        getGalleryCountsByEmail(),
-      ]);
-      const mergedCounts: Record<string, number> = { ...localCounts };
-      for (const [k, v] of Object.entries(serverCounts)) {
-        mergedCounts[k] = Math.max(mergedCounts[k] || 0, v);
-      }
-      setApprovedEmails(emails);
-      setGalleryCounts(mergedCounts);
-    }
-  }, []);
+    },
+    [authedFetchJson]
+  );
 
   const verifyEmail = useCallback(
     async (rawEmail: string) => {
@@ -410,20 +537,25 @@ export function DashboardPage() {
   // Poll for incoming client submission notifications while Studio Dashboard is active
   useEffect(() => {
     if (!accessState?.approved || !backendApiActive) return;
-    const slugList = galleries.map((g) => g.slug);
 
     const checkNow = () => {
+      const slugList = galleriesRef.current.map((g) => g.slug);
       void loadNotifications(slugList, true);
     };
-    const interval = window.setInterval(checkNow, 20000);
+    const interval = window.setInterval(checkNow, 8000);
     const onFocus = () => checkNow();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') checkNow();
+    };
     window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
       window.clearInterval(interval);
       window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [accessState?.approved, backendApiActive, galleries, loadNotifications]);
+  }, [accessState?.approved, backendApiActive, loadNotifications]);
 
   const handleEnableNotifications = async () => {
     const res = await requestBrowserNotificationPermission();
@@ -432,14 +564,24 @@ export function DashboardPage() {
 
   const handleMarkAllNotificationsRead = async () => {
     const slugs = galleries.map((g) => g.slug);
-    await safeFetchJson('/api/notifications/read', {
+    await authedFetchJson('/api/notifications/read', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ all: true, slugs }),
     });
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
     setUnreadCount(0);
     updatePwaBadge(0);
+  };
+
+  const handleRefreshSubmissions = async () => {
+    if (!accessState?.approved || refreshingWorkspace) return;
+    setRefreshingWorkspace(true);
+    try {
+      await loadWorkspaceData(accessState.checkedEmail, accessState.isAdmin);
+    } finally {
+      setRefreshingWorkspace(false);
+    }
   };
 
   const handleOpenReviewModal = async (gal: GalleryRecord, notifId?: string) => {
@@ -484,9 +626,9 @@ export function DashboardPage() {
     }
 
     if (notifId) {
-      await safeFetchJson('/api/notifications/read', {
+      await authedFetchJson('/api/notifications/read', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: notifId, slugs: galleries.map((g) => g.slug) }),
       });
       setNotifications((prev) => {
@@ -610,11 +752,16 @@ export function DashboardPage() {
       await saveStudioProfile(accessState.checkedEmail, cleanStudio, '');
       await saveGallery(gallery);
 
-      await fetch('/api/galleries', {
+      const syncRes = await authedFetchJson<{ ok?: boolean; error?: string }>('/api/galleries', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(gallery),
-      }).catch(() => {});
+      });
+      if (!syncRes.isJsonApi || !syncRes.ok) {
+        setCsvNotice(
+          'Gallery saved locally, but could not sync to the studio server right now. Tap Refresh once connected before sharing the link.'
+        );
+      }
 
       setClientName('');
       setDriveUrl('');
@@ -652,14 +799,14 @@ export function DashboardPage() {
         hasPasscode: Boolean(nextPasscodeHash),
       };
       await saveGallery(updated);
-      await fetch('/api/galleries', {
+      await authedFetchJson('/api/galleries', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...updated,
           clearPasscode: editClearPasscode,
         }),
-      }).catch(() => {});
+      });
 
       setEditingGallery(null);
       setEditPasscode('');
@@ -703,19 +850,24 @@ export function DashboardPage() {
     try {
       const res = await safeFetchJson<{
         selections?: Array<{ filename: string; drive_file_id: string; selected_at: string }>;
+        submittedAt?: string | null;
       }>(`/api/selections?slug=${encodeURIComponent(slug)}`);
-      if (
-        res.isJsonApi &&
-        res.ok &&
-        Array.isArray(res.data?.selections) &&
-        res.data.selections.length > 0
-      ) {
-        await replaceSelections(slug, res.data.selections);
+      if (res.isJsonApi && res.ok && res.data) {
+        if (Array.isArray(res.data.selections) && res.data.selections.length > 0) {
+          await replaceSelections(slug, res.data.selections);
+        }
+        if (res.data.submittedAt) {
+          await markGallerySubmitted(slug, res.data.submittedAt);
+        }
         if (accessState) {
           const list = await listGalleries(
             accessState.isAdmin ? undefined : accessState.checkedEmail
           );
           setGalleries(list);
+          await loadNotifications(
+            list.map((g) => g.slug),
+            false
+          );
         }
       }
     } finally {
@@ -1183,6 +1335,19 @@ export function DashboardPage() {
           <div className="mt-3 divide-y divide-[#DCE6F0] dark:divide-[#263B55]">
             {notifications.slice(0, 8).map((notif) => {
               const matchedGal = galleries.find((g) => g.slug === notif.gallerySlug);
+              const reviewGal: GalleryRecord = matchedGal ?? {
+                id: notif.gallerySlug,
+                slug: notif.gallerySlug,
+                ownerEmail: notif.ownerEmail || accessState.checkedEmail,
+                studioName: notif.studioName,
+                clientName: notif.clientName,
+                driveFolderId: 'demo',
+                driveFolderUrl: '',
+                targetCount: null,
+                createdAt: notif.submittedAt,
+                submittedAt: notif.submittedAt,
+                whatsappNumber: '',
+              };
               return (
                 <div
                   key={notif.id}
@@ -1205,17 +1370,15 @@ export function DashboardPage() {
                       {new Date(notif.submittedAt).toLocaleString()}
                     </p>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {matchedGal && (
-                      <button
-                        type="button"
-                        onClick={() => handleOpenReviewModal(matchedGal, notif.id)}
-                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[10px] bg-[#101E35] px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425]"
-                      >
-                        <Images className="h-3.5 w-3.5" />
-                        <span>View Submitted Picks</span>
-                      </button>
-                    )}
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenReviewModal(reviewGal, notif.id)}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[10px] bg-[#101E35] px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#24517D] dark:bg-[#00C8F0] dark:text-[#0B1425]"
+                    >
+                      <Images className="h-3.5 w-3.5" />
+                      <span>View Submitted Picks</span>
+                    </button>
                   </div>
                 </div>
               );
@@ -1470,6 +1633,18 @@ export function DashboardPage() {
                 </h2>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleRefreshSubmissions}
+                    disabled={refreshingWorkspace}
+                    title="Check for new client submissions"
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-[8px] border border-[#DCE6F0] bg-white px-2.5 py-1 text-xs font-medium text-[#101E35] whitespace-nowrap transition-colors hover:bg-[#EAF4FA] disabled:opacity-50 dark:border-[#263B55] dark:bg-[#101E35] dark:text-white dark:hover:bg-[#0B1425]"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${refreshingWorkspace ? 'animate-spin' : ''}`}
+                    />
+                    <span>{refreshingWorkspace ? 'Refreshing...' : 'Refresh'}</span>
+                  </button>
                   <div className="relative">
                     <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B] dark:text-[#A9BCD1]" />
                     <input

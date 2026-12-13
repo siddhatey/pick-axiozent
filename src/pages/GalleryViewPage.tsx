@@ -55,6 +55,7 @@ export function GalleryViewPage() {
   const [compactGrid, setCompactGrid] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState('');
   const [submittedScreen, setSubmittedScreen] = useState(false);
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const [showScrollTop, setShowScrollTop] = useState(false);
@@ -211,7 +212,7 @@ export function GalleryViewPage() {
 
   const scheduleAutoSync = useCallback(
     (
-      gallerySlug: string,
+      galSnapshot: GalleryRecord,
       nextMap: Record<string, { filename: string; selectedAt: string }>
     ) => {
       if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
@@ -222,17 +223,26 @@ export function GalleryViewPage() {
           drive_file_id: driveId,
           selected_at: info.selectedAt,
         }));
+        const ownerEmail =
+          galSnapshot.ownerEmail && galSnapshot.ownerEmail !== 'shared@axiozent.com'
+            ? galSnapshot.ownerEmail
+            : undefined;
         try {
-          await fetch('/api/selections', {
+          const res = await safeFetchJson('/api/selections', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              slug: gallerySlug,
+              slug: galSnapshot.slug,
+              studioName: galSnapshot.studioName,
+              clientName: galSnapshot.clientName,
+              ownerEmail,
+              driveFolderId: galSnapshot.driveFolderId,
+              targetCount: galSnapshot.targetCount,
               selections: rows,
               submitted: false,
             }),
           });
-          setSyncNotice('Saved');
+          setSyncNotice(res.ok ? 'Saved' : 'Saved locally');
           setTimeout(() => setSyncNotice(''), 1500);
         } catch {
           setSyncNotice('Saved locally');
@@ -260,7 +270,7 @@ export function GalleryViewPage() {
         } else {
           delete next[photo.id];
         }
-        scheduleAutoSync(gallery.slug, next);
+        scheduleAutoSync(gallery, next);
         return next;
       });
     },
@@ -298,6 +308,7 @@ export function GalleryViewPage() {
       syncTimerRef.current = null;
     }
     setSubmitting(true);
+    setSubmitError('');
     try {
       const now = new Date().toISOString();
       const rows = Object.entries(selectedMap).map(([driveId, info]) => ({
@@ -305,24 +316,51 @@ export function GalleryViewPage() {
         drive_file_id: driveId,
         selected_at: String(info.selectedAt || '').trim() || now,
       }));
+      const ownerEmail =
+        gallery.ownerEmail && gallery.ownerEmail !== 'shared@axiozent.com'
+          ? gallery.ownerEmail
+          : undefined;
 
       await replaceSelections(gallery.slug, rows);
       await markGallerySubmitted(gallery.slug, now);
-      await safeFetchJson('/api/selections', {
+
+      const submitRes = await safeFetchJson<{
+        ok?: boolean;
+        count?: number;
+        submittedAt?: string | null;
+        error?: string;
+      }>('/api/selections', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           slug: gallery.slug,
           studioName: gallery.studioName,
           clientName: gallery.clientName,
+          ownerEmail,
+          driveFolderId: gallery.driveFolderId,
+          targetCount: gallery.targetCount,
           selections: rows,
           submitted: true,
         }),
       });
 
-      setGallery((g) => (g ? { ...g, submittedAt: now } : g));
+      if (!submitRes.isJsonApi || !submitRes.ok || !submitRes.data?.ok) {
+        setSubmitError(
+          submitRes.data?.error ||
+            'Could not deliver your selection to the studio right now. Check your connection and tap Submit Selection again.'
+        );
+        return;
+      }
+
+      const confirmedAt = submitRes.data.submittedAt || now;
+      await markGallerySubmitted(gallery.slug, confirmedAt);
+      setGallery((g) => (g ? { ...g, submittedAt: confirmedAt } : g));
       setSubmittedScreen(true);
       window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch {
+      setSubmitError(
+        'Could not deliver your selection to the studio right now. Check your connection and tap Submit Selection again.'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -724,6 +762,15 @@ export function GalleryViewPage() {
             )}
           </button>
         </div>
+
+        {submitError && (
+          <div
+            role="alert"
+            className="mt-4 rounded-[12px] border border-[#E5484D]/40 bg-[#E5484D]/10 px-4 py-3 text-xs font-medium text-[#E5484D]"
+          >
+            {submitError}
+          </div>
+        )}
       </section>
 
       {/* Photo Grid */}
@@ -860,6 +907,15 @@ export function GalleryViewPage() {
               );
             })}
           </div>
+
+          {submitError && (
+            <div
+              role="alert"
+              className="mt-6 rounded-[14px] border border-[#E5484D]/40 bg-[#E5484D]/10 px-4 py-3 text-xs font-medium text-[#E5484D]"
+            >
+              {submitError}
+            </div>
+          )}
 
           <div className="mt-8 flex flex-col items-center justify-between gap-4 rounded-[20px] border border-[#DCE6F0] bg-white p-5 dark:border-[#263B55] dark:bg-[#101E35] sm:flex-row">
             <div>
