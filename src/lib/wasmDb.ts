@@ -170,12 +170,6 @@ function seedDefaults(db: Database, superAdminEmail: string) {
   );
 
   db.run(
-    `INSERT OR IGNORE INTO approved_emails (email, studio_name, enabled, is_admin, created_at)
-     VALUES (?, ?, 1, 0, ?)`,
-    ['studio@axiozent.com', 'Axiozent Creative Collective', now]
-  );
-
-  db.run(
     `INSERT OR IGNORE INTO studio_profiles (email, studio_name, whatsapp_number, updated_at)
      VALUES (?, ?, ?, ?)`,
     [superAdminEmail, 'Axiozent Studio', '', now]

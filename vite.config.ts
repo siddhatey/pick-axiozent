@@ -85,7 +85,7 @@ export default defineConfig(() => {
           cleanupOutdatedCaches: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,wasm}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/ads\.txt$/, /^\/robots\.txt$/],
           runtimeCaching: [
             {
               urlPattern: /^\/api\/.*/i,

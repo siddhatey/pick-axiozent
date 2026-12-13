@@ -1,31 +1,80 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
+import { useLocation } from 'react-router-dom';
+
+declare global {
+  interface Window {
+    adsbygoogle?: Array<Record<string, unknown>>;
+  }
+}
+
+const ADSENSE_CLIENT =
+  (import.meta.env.VITE_ADSENSE_CLIENT as string | undefined)?.trim() ||
+  'ca-pub-6532388685238628';
+
+const SLOT_BANNER = (import.meta.env.VITE_ADSENSE_SLOT_BANNER as string | undefined)?.trim() || '';
+const SLOT_INGRID = (import.meta.env.VITE_ADSENSE_SLOT_INGRID as string | undefined)?.trim() || '';
+const SLOT_CONFIRM = (import.meta.env.VITE_ADSENSE_SLOT_CONFIRM as string | undefined)?.trim() || '';
+
+interface AdSenseUnitProps {
+  slot: string;
+  format?: string;
+  fullWidthResponsive?: boolean;
+  className?: string;
+}
+
+function AdSenseUnit({
+  slot,
+  format = 'auto',
+  fullWidthResponsive = true,
+  className = '',
+}: AdSenseUnitProps) {
+  const insRef = useRef<HTMLModElement | null>(null);
+  const pushedRef = useRef(false);
+
+  useEffect(() => {
+    if (!slot || pushedRef.current) return;
+    const el = insRef.current;
+    if (!el || el.getAttribute('data-adsbygoogle-status')) return;
+    pushedRef.current = true;
+    try {
+      (window.adsbygoogle = window.adsbygoogle || []).push({});
+    } catch {
+      // Ignore AdSense initialization errors when blocked by browser extensions
+    }
+  }, [slot]);
+
+  return (
+    <ins
+      ref={insRef}
+      className={`adsbygoogle block ${className}`.trim()}
+      data-ad-client={ADSENSE_CLIENT}
+      data-ad-slot={slot}
+      data-ad-format={format}
+      data-full-width-responsive={fullWidthResponsive ? 'true' : 'false'}
+    />
+  );
+}
 
 export function StickyBottomAd() {
+  const { pathname } = useLocation();
+
+  // Keep studio dashboard and auth/admin workspaces free of manual ad banners
+  if (!SLOT_BANNER || pathname.startsWith('/dashboard')) {
+    return null;
+  }
+
   return (
     <aside
       aria-label="Advertisement"
       className="fixed bottom-0 left-0 right-0 z-30 border-t border-[#DCE6F0] bg-white/95 backdrop-blur-md dark:border-[#263B55] dark:bg-[#0B1425]/95"
     >
       <div className="mx-auto flex max-w-6xl items-center justify-center px-3 py-1.5 md:py-2">
-        <div
-          data-ad-slot="bottom-sticky-banner"
-          className="flex h-[50px] w-[320px] items-center justify-between rounded-lg border border-dashed border-[#DCE6F0] bg-[#F5F8FC] px-3 text-xs text-[#64748B] dark:border-[#263B55] dark:bg-[#101E35] dark:text-[#A9BCD1] md:h-[90px] md:w-[728px] md:px-5"
-        >
-          <div className="flex items-center gap-2.5 truncate">
-            <span className="font-mono text-[10px] tracking-wider uppercase text-[#24517D] dark:text-[#00C8F0]">
-              Ad
-            </span>
-            <span className="truncate font-medium text-[#101E35] dark:text-white">
-              Axiozent Pick Sponsor Slot
-            </span>
-            <span className="hidden text-[#64748B] dark:text-[#A9BCD1] md:inline">
-              · AdSense 728×90 Leaderboard / 320×50 Mobile Banner
-            </span>
-          </div>
-          <span className="shrink-0 font-mono text-[10px] text-[#64748B] dark:text-[#A9BCD1]">
-            <span className="md:hidden">320×50</span>
-            <span className="hidden md:inline">728×90</span>
-          </span>
+        <div className="w-[320px] min-h-[50px] overflow-hidden md:w-[728px] md:min-h-[90px]">
+          <AdSenseUnit
+            slot={SLOT_BANNER}
+            format="horizontal"
+            className="h-[50px] w-[320px] md:h-[90px] md:w-[728px]"
+          />
         </div>
       </div>
     </aside>
@@ -33,52 +82,46 @@ export function StickyBottomAd() {
 }
 
 export function InGridAdCard({ batchNumber }: { batchNumber: number }) {
+  if (!SLOT_INGRID) {
+    return null;
+  }
+
   return (
     <div
-      data-ad-slot="in-grid-24"
-      aria-label="Sponsored advertisement"
-      className="col-span-2 flex flex-col justify-between rounded-[18px] border border-[#DCE6F0] bg-[#EAF4FA]/70 p-4 dark:border-[#263B55] dark:bg-[#101E35] sm:col-span-1"
+      data-ad-batch={batchNumber}
+      aria-label="Advertisement"
+      className="col-span-2 flex flex-col justify-between overflow-hidden rounded-[18px] border border-[#DCE6F0] bg-[#EAF4FA]/70 p-3 dark:border-[#263B55] dark:bg-[#101E35] sm:col-span-1"
     >
-      <div className="flex items-center justify-between text-[11px] text-[#64748B] dark:text-[#A9BCD1]">
-        <span className="font-mono uppercase tracking-wider">Advertisement</span>
-        <span className="font-mono">Slot #{batchNumber}</span>
+      <div className="mb-2 flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-[#64748B] dark:text-[#A9BCD1]">
+        <span>Advertisement</span>
       </div>
-      <div className="my-4 flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-[#DCE6F0] bg-white/80 p-4 text-center dark:border-[#263B55] dark:bg-[#0B1425]/70">
-        <p className="font-display text-sm font-semibold text-[#101E35] dark:text-white">
-          Sponsored Placement
-        </p>
-        <p className="mt-1 text-xs leading-relaxed text-[#64748B] dark:text-[#A9BCD1]">
-          AdSense in-feed unit keeping Axiozent Pick 100% free and unlimited for studios.
-        </p>
-      </div>
-      <div className="text-right font-mono text-[10px] text-[#64748B] dark:text-[#A9BCD1]">
-        Every 24 photos
+      <div className="flex flex-1 items-center justify-center overflow-hidden rounded-xl bg-white/80 dark:bg-[#0B1425]/70">
+        <AdSenseUnit slot={SLOT_INGRID} format="fluid" className="min-h-[200px] w-full" />
       </div>
     </div>
   );
 }
 
 export function SubmissionRectAd() {
+  if (!SLOT_CONFIRM) {
+    return null;
+  }
+
   return (
     <div
-      data-ad-slot="submission-confirm-300x250"
       aria-label="Advertisement"
-      className="mx-auto flex h-[250px] w-[300px] flex-col justify-between rounded-[16px] border border-[#DCE6F0] bg-[#EAF4FA]/60 p-4 dark:border-[#263B55] dark:bg-[#101E35]"
+      className="mx-auto flex w-[300px] flex-col overflow-hidden rounded-[16px] border border-[#DCE6F0] bg-[#EAF4FA]/60 p-2.5 dark:border-[#263B55] dark:bg-[#101E35]"
     >
-      <div className="flex items-center justify-between text-[11px] font-mono text-[#64748B] dark:text-[#A9BCD1]">
-        <span className="uppercase tracking-wider">Advertisement</span>
-        <span>300×250</span>
+      <div className="mb-1.5 text-left font-mono text-[10px] uppercase tracking-wider text-[#64748B] dark:text-[#A9BCD1]">
+        Advertisement
       </div>
-      <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-[#DCE6F0] bg-white/90 px-4 text-center dark:border-[#263B55] dark:bg-[#0B1425]/80 my-2.5">
-        <p className="font-display text-sm font-semibold text-[#101E35] dark:text-white">
-          AdSense Medium Rectangle
-        </p>
-        <p className="mt-1.5 text-xs text-[#64748B] dark:text-[#A9BCD1]">
-          Non-intrusive confirmation placement supporting unlimited free galleries.
-        </p>
-      </div>
-      <div className="text-center font-mono text-[10px] text-[#64748B] dark:text-[#A9BCD1]">
-        pick.axiozent.com
+      <div className="h-[250px] w-full overflow-hidden rounded-xl bg-white/90 dark:bg-[#0B1425]/80">
+        <AdSenseUnit
+          slot={SLOT_CONFIRM}
+          format="rectangle"
+          fullWidthResponsive={false}
+          className="h-[250px] w-full"
+        />
       </div>
     </div>
   );

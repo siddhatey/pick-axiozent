@@ -1433,7 +1433,7 @@ export function DashboardPage() {
                 required
                 value={emailInput}
                 onChange={(e) => setEmailInput(e.target.value)}
-                placeholder="studio@axiozent.com"
+                placeholder="photographer@yourstudio.com"
                 className="mt-1.5 w-full rounded-[12px] border border-[#DCE6F0] bg-[#F5F8FC] px-4 py-3 text-sm text-[#101E35] focus:border-[#00C8F0] focus:outline-none dark:border-[#263B55] dark:bg-[#0B1425] dark:text-white"
               />
             </div>
@@ -1451,19 +1451,6 @@ export function DashboardPage() {
               Continue with Email
             </button>
           </form>
-
-          <div className="mt-6 border-t border-[#DCE6F0] pt-4 text-xs text-[#64748B] dark:border-[#263B55] dark:text-[#A9BCD1]">
-            <p>
-              Pre-approved studio preview:{' '}
-              <button
-                type="button"
-                onClick={() => verifyEmail('studio@axiozent.com')}
-                className="font-mono font-medium text-[#24517D] underline underline-offset-2 hover:text-[#00C8F0] dark:text-[#00C8F0]"
-              >
-                studio@axiozent.com
-              </button>
-            </p>
-          </div>
         </div>
       </main>
     );
@@ -1473,7 +1460,7 @@ export function DashboardPage() {
   if (!accessState.approved) {
     const requestMessage = `Hello Axiozent Team, please enable Studio Dashboard access on Axiozent Pick for my email: ${accessState.checkedEmail}`;
     const whatsappHref = `https://wa.me/?text=${encodeURIComponent(requestMessage)}`;
-    const mailtoHref = `mailto:studio@axiozent.com?subject=${encodeURIComponent(
+    const mailtoHref = `mailto:support@axiozent.com?subject=${encodeURIComponent(
       'Axiozent Pick Studio Access Request'
     )}&body=${encodeURIComponent(requestMessage)}`;
 
